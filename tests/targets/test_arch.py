@@ -444,6 +444,45 @@ def _ons_tenure_fact(*, measure_id: str, value: float) -> dict:
     return row
 
 
+def _ehs_social_rent_fact(*, value: float = 118) -> dict:
+    row = _consumer_fact(
+        concept="uk_housing.mean_weekly_social_rent",
+        value=value,
+        geography_id="E92000001",
+        source_concept="mhclg_ehs.mean_weekly_social_rent",
+    )
+    row["period"] = {"type": "fiscal_year", "value": "2023-24"}
+    row["entity"] = {"name": "dwelling", "role": "social_rented_dwelling"}
+    row["observed_measure"]["unit"] = "gbp_per_week"
+    row["source"]["source_name"] = "mhclg"
+    row["observed_measure"]["source_name"] = "mhclg"
+    row["source"]["source_table"] = "English Housing Survey 2023-24 rented sectors"
+    row["observed_measure"]["source_table"] = (
+        "English Housing Survey 2023-24 rented sectors"
+    )
+    row["aggregation"] = {"method": "mean"}
+    row["layout"] = {
+        "source_row_id": "social_rent",
+        "measure_id": "mean_weekly_rent",
+        "record_set_id": "mhclg_ehs.fy2023_24.social_rent_weekly_costs",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_housing",
+        "constraints": [
+            {
+                "variable": "housing.tenure",
+                "operator": "==",
+                "value": "social_rent",
+            }
+        ],
+    }
+    row["lineage"]["source_record_id"] = (
+        "mhclg_ehs.fy2023_24.social_rent_weekly_costs.social_rent.mean_weekly_rent"
+    )
+    row["lineage"]["source_cell_keys"] = ["cell-mean-weekly-rent"]
+    return row
+
+
 def _ons_population_projection_fact(
     *,
     source_row_id: str,
@@ -1357,6 +1396,51 @@ def test_arch_provider_maps_ons_tenure_counts(tmp_path: Path) -> None:
     assert len(total.filters) == 1
     assert total.metadata["geo_code"] == "ENGLAND"
     assert total.metadata["source_geo_code"] == "E92000001"
+
+
+def test_arch_provider_maps_ehs_social_rent_rate_to_pe_target(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(facts_path, [_ehs_social_rent_fact()])
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025, provider_filters={"sources": ["ehs"]})
+    ).targets
+
+    assert len(targets) == 1
+    target = targets[0]
+    assert target.name == "housing/rent_social"
+    assert target.entity is EntityType.HOUSEHOLD
+    assert target.value == 30_680_000_000
+    assert target.measure == "rent"
+    assert target.aggregation is TargetAggregation.SUM
+    assert target.source == "ehs"
+    assert target.units == "gbp"
+    assert [(f.feature, f.operator, f.value) for f in target.filters] == [
+        (
+            "tenure_type",
+            FilterOperator.IN,
+            ("RENT_FROM_COUNCIL", "RENT_FROM_HA"),
+        ),
+    ]
+    assert target.metadata["variable"] == "rent"
+    assert target.metadata["geographic_level"] == "national"
+    assert target.metadata["geo_code"] == "GBR"
+    assert target.metadata["source_geo_code"] == "E92000001"
+    assert target.metadata["source_period_value"] == "2023-24"
+    assert target.metadata["source_value"] == 118
+    assert target.metadata["source_unit"] == "gbp_per_week"
+    assert target.metadata["target_weeks_per_year"] == 52
+    assert target.metadata["target_household_base"] == 5_000_000
+    assert (
+        target.metadata["target_adjustment"]
+        == "policyengine_ehs_weekly_social_rent_times_52_times_uk_social_renter_base"
+    )
+    assert (
+        target.metadata["target_proxy"]
+        == "england_ehs_social_rent_rate_applied_to_policyengine_uk_social_renter_base"
+    )
 
 
 def test_arch_provider_maps_ons_and_nrs_demographic_counts(tmp_path: Path) -> None:

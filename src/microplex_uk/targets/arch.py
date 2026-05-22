@@ -256,6 +256,10 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "num_vehicles",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_housing.mean_weekly_social_rent": UKArchConceptMapping(
+        "housing/rent_social",
+        "rent",
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -869,6 +873,8 @@ _UC_FAMILY_TYPE_VALUES = {
 }
 
 _NTS_TARGET_HOUSEHOLD_BASE = 29_600_000
+_EHS_SOCIAL_RENT_WEEKS_PER_YEAR = 52
+_EHS_SOCIAL_RENT_HOUSEHOLD_BASE = 5_000_000
 
 
 def _microplex_geography_code(
@@ -920,7 +926,10 @@ def _target_geography_for_arch_fact(
     source_geography_level: str,
     source_geography_id: object,
 ) -> tuple[str, object]:
-    if mapping.name == "nts/household_vehicle_availability":
+    if mapping.name in {
+        "nts/household_vehicle_availability",
+        "housing/rent_social",
+    }:
         return "national", "GBR"
     return source_geography_level, source_geography_id
 
@@ -930,7 +939,10 @@ def _target_geography_name_for_arch_fact(
     source_geography: Mapping[str, Any],
     target_geography_id: object,
 ) -> object:
-    if mapping.name == "nts/household_vehicle_availability":
+    if mapping.name in {
+        "nts/household_vehicle_availability",
+        "housing/rent_social",
+    }:
         return _microplex_geography_name(target_geography_id)
     return _microplex_geography_name_from_source(source_geography)
 
@@ -941,6 +953,8 @@ def _target_source_for_arch_fact(
 ) -> str:
     if mapping.name == "nts/household_vehicle_availability":
         return "nts"
+    if mapping.name == "housing/rent_social":
+        return "ehs"
     return source_name
 
 
@@ -950,6 +964,8 @@ def _target_units_for_arch_fact(
 ) -> object:
     if mapping.name == "nts/household_vehicle_availability":
         return "count"
+    if mapping.name == "housing/rent_social":
+        return "gbp"
     return source_units
 
 
@@ -1155,6 +1171,18 @@ def _constraint_filters(
                     feature="num_vehicles",
                     operator=str(operator),
                     value=value,
+                )
+            )
+        elif (
+            variable == "housing.tenure"
+            and operator == "=="
+            and value == "social_rent"
+        ):
+            filters.append(
+                TargetFilter(
+                    feature="tenure_type",
+                    operator="in",
+                    value=("RENT_FROM_COUNCIL", "RENT_FROM_HA"),
                 )
             )
         elif (
@@ -1540,6 +1568,12 @@ def _target_value_for_arch_fact(
     value = _numeric_value(row.get("value"))
     if mapping.name == "nts/household_vehicle_availability":
         return value * _NTS_TARGET_HOUSEHOLD_BASE
+    if mapping.name == "housing/rent_social":
+        return (
+            value
+            * _EHS_SOCIAL_RENT_WEEKS_PER_YEAR
+            * _EHS_SOCIAL_RENT_HOUSEHOLD_BASE
+        )
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1562,6 +1596,16 @@ def _target_value_metadata(
             "target_adjustment": "policyengine_nts_share_times_uk_household_base",
             "target_proxy": "england_nts_rate_applied_to_policyengine_uk_household_base",
         }
+    if mapping.name == "housing/rent_social":
+        return {
+            "source_value": _numeric_value(row.get("value")),
+            "source_unit": "gbp_per_week",
+            "target_weeks_per_year": _EHS_SOCIAL_RENT_WEEKS_PER_YEAR,
+            "target_household_base": _EHS_SOCIAL_RENT_HOUSEHOLD_BASE,
+            "target_adjustment": "policyengine_ehs_weekly_social_rent_times_52_times_uk_social_renter_base",
+            "target_proxy": "england_ehs_social_rent_rate_applied_to_policyengine_uk_social_renter_base",
+            "source_period_value": _mapping_value(row.get("period")).get("value"),
+        }
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1581,6 +1625,8 @@ def _target_value_metadata(
 
 
 def _target_period_for_arch_fact(base_name: str, row: Mapping[str, Any]) -> int:
+    if base_name == "housing/rent_social":
+        return 2025
     if base_name == "sss/scottish_child_payment":
         period = _mapping_value(row.get("period"))
         value = period.get("value")
