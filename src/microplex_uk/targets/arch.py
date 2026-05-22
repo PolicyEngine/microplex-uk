@@ -194,6 +194,11 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "tenure_type",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_households.household_count": UKArchConceptMapping(
+        "ons/household_type",
+        "family_type",
+        aggregation=TargetAggregation.COUNT,
+    ),
     "uk_demographics.population": UKArchConceptMapping(
         "ons/demographics",
         "age",
@@ -872,6 +877,23 @@ _UC_FAMILY_TYPE_VALUES = {
     "couple_with_children": "COUPLE_WITH_CHILDREN",
 }
 
+_HOUSEHOLD_TYPE_TARGET_NAMES = {
+    "lone_under_65": "ons/lone_households_under_65",
+    "lone_65_or_over": "ons/lone_households_over_65",
+    "unrelated_adults": "ons/unrelated_adult_households",
+    "couple_no_children": "ons/couple_no_children_households",
+    "couple_1_to_2_dependent_children": "ons/couple_under_3_children_households",
+    "couple_3_plus_dependent_children": "ons/couple_3_plus_children_households",
+    "couple_non_dependent_children_only": (
+        "ons/couple_non_dependent_children_only_households"
+    ),
+    "lone_parent_dependent_children": "ons/lone_parent_dependent_children_households",
+    "lone_parent_non_dependent_children_only": (
+        "ons/lone_parent_non_dependent_children_households"
+    ),
+    "multi_family": "ons/multi_family_households",
+}
+
 _NTS_TARGET_HOUSEHOLD_BASE = 29_600_000
 _EHS_SOCIAL_RENT_WEEKS_PER_YEAR = 52
 _EHS_SOCIAL_RENT_HOUSEHOLD_BASE = 5_000_000
@@ -1266,6 +1288,8 @@ def _constraint_filters(
                         value=value,
                     )
                 )
+        elif variable == "uk_households.household_type" and operator == "==":
+            filters.extend(_household_type_filters(str(value)))
         elif (
             variable
             == "uk_personal_independence_payment.daily_living_award_status"
@@ -1433,6 +1457,72 @@ def _uc_payment_amount_filter(
     return None
 
 
+def _household_type_filters(source_row_id: str) -> tuple[TargetFilter, ...]:
+    profiles: dict[str, tuple[TargetFilter, ...]] = {
+        "lone_under_65": (
+            TargetFilter(feature="family_type", operator="==", value="SINGLE"),
+            TargetFilter(feature="num_children", operator="==", value=0),
+            TargetFilter(feature="age", operator="<", value=65),
+        ),
+        "lone_65_or_over": (
+            TargetFilter(feature="family_type", operator="==", value="SINGLE"),
+            TargetFilter(feature="num_children", operator="==", value=0),
+            TargetFilter(feature="age", operator=">=", value=65),
+        ),
+        "unrelated_adults": (
+            TargetFilter(feature="family_type", operator="==", value="SINGLE"),
+            TargetFilter(feature="num_children", operator="==", value=0),
+            TargetFilter(feature="household_person_count", operator=">", value=1),
+        ),
+        "couple_no_children": (
+            TargetFilter(
+                feature="family_type",
+                operator="==",
+                value="COUPLE_NO_CHILDREN",
+            ),
+        ),
+        "couple_1_to_2_dependent_children": (
+            TargetFilter(
+                feature="family_type",
+                operator="==",
+                value="COUPLE_WITH_CHILDREN",
+            ),
+            TargetFilter(feature="num_children", operator=">=", value=1),
+            TargetFilter(feature="num_children", operator="<=", value=2),
+        ),
+        "couple_3_plus_dependent_children": (
+            TargetFilter(
+                feature="family_type",
+                operator="==",
+                value="COUPLE_WITH_CHILDREN",
+            ),
+            TargetFilter(feature="num_children", operator=">=", value=3),
+        ),
+        "couple_non_dependent_children_only": (
+            TargetFilter(
+                feature="family_type",
+                operator="==",
+                value="COUPLE_NO_CHILDREN",
+            ),
+            TargetFilter(feature="household_person_count", operator=">", value=2),
+        ),
+        "lone_parent_dependent_children": (
+            TargetFilter(feature="family_type", operator="==", value="LONE_PARENT"),
+            TargetFilter(feature="num_children", operator=">", value=0),
+        ),
+        "lone_parent_non_dependent_children_only": (
+            TargetFilter(feature="family_type", operator="==", value="SINGLE"),
+            TargetFilter(feature="num_children", operator="==", value=0),
+            TargetFilter(feature="household_person_count", operator=">", value=1),
+            TargetFilter(feature="age", operator=">=", value=40),
+        ),
+        "multi_family": (
+            TargetFilter(feature="household_num_benunits", operator=">", value=1),
+        ),
+    }
+    return profiles.get(source_row_id, ())
+
+
 def _target_variable_for_arch_fact(
     mapping: UKArchConceptMapping,
     row: Mapping[str, Any],
@@ -1536,6 +1626,8 @@ def _target_name_for_arch_fact(
             return _spi_income_band_target_name(base_name, row, target_variable)
         if base_name == "ons/tenure":
             return _tenure_target_name(base_name, row)
+        if base_name == "ons/household_type":
+            return _household_type_target_name(base_name, row)
         if base_name == "ons/demographics":
             return _demographics_target_name(base_name, row)
         if base_name == "dwp/pip_dl_claimants":
@@ -1705,6 +1797,14 @@ def _tenure_target_name(base_name: str, row: Mapping[str, Any]) -> str:
     }
     suffix = suffixes.get(measure_id)
     return f"ons/{suffix}" if suffix else base_name
+
+
+def _household_type_target_name(base_name: str, row: Mapping[str, Any]) -> str:
+    layout = _mapping_value(row.get("layout"))
+    return _HOUSEHOLD_TYPE_TARGET_NAMES.get(
+        str(layout.get("source_row_id")),
+        base_name,
+    )
 
 
 def _demographics_target_name(base_name: str, row: Mapping[str, Any]) -> str:

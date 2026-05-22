@@ -444,6 +444,46 @@ def _ons_tenure_fact(*, measure_id: str, value: float) -> dict:
     return row
 
 
+def _ons_household_type_fact(*, source_row_id: str, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_households.household_count",
+        value=value,
+        geography_id="GBR",
+        source_concept="ons.families_households_table_7_households_by_type",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["entity"] = {"name": "household", "role": "household"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["source"]["source_table"] = "ONS Families and households 2024 Table 7"
+    row["observed_measure"]["source_table"] = (
+        "ONS Families and households 2024 Table 7"
+    )
+    row["aggregation"] = {"method": "count"}
+    row["layout"] = {
+        "source_row_id": source_row_id,
+        "measure_id": "households",
+        "record_set_id": "ons_families_households.cy2024.households_by_type",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_households",
+        "constraints": [
+            {
+                "variable": "uk_households.household_type",
+                "operator": "==",
+                "value": source_row_id,
+            }
+        ],
+    }
+    row["lineage"]["source_record_id"] = (
+        f"ons_families_households.cy2024.households_by_type."
+        f"{source_row_id}.households"
+    )
+    row["lineage"]["source_cell_keys"] = [f"cell-{source_row_id}"]
+    return row
+
+
 def _ehs_social_rent_fact(*, value: float = 118) -> dict:
     row = _consumer_fact(
         concept="uk_housing.mean_weekly_social_rent",
@@ -1396,6 +1436,83 @@ def test_arch_provider_maps_ons_tenure_counts(tmp_path: Path) -> None:
     assert len(total.filters) == 1
     assert total.metadata["geo_code"] == "ENGLAND"
     assert total.metadata["source_geo_code"] == "E92000001"
+
+
+def test_arch_provider_maps_ons_household_type_counts(tmp_path: Path) -> None:
+    source_values = {
+        "lone_under_65": 4_126_000,
+        "lone_65_or_over": 4_307_000,
+        "unrelated_adults": 774_000,
+        "couple_no_children": 8_135_000,
+        "couple_1_to_2_dependent_children": 5_209_000,
+        "couple_3_plus_dependent_children": 963_000,
+        "couple_non_dependent_children_only": 1_798_000,
+        "lone_parent_dependent_children": 1_881_000,
+        "lone_parent_non_dependent_children_only": 1_160_000,
+        "multi_family": 254_000,
+    }
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_household_type_fact(
+                source_row_id=source_row_id,
+                value=value,
+            )
+            for source_row_id, value in source_values.items()
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2024, provider_filters={"concepts": ["uk_households.household_count"]})
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "ons/lone_households_under_65",
+        "ons/lone_households_over_65",
+        "ons/unrelated_adult_households",
+        "ons/couple_no_children_households",
+        "ons/couple_under_3_children_households",
+        "ons/couple_3_plus_children_households",
+        "ons/couple_non_dependent_children_only_households",
+        "ons/lone_parent_dependent_children_households",
+        "ons/lone_parent_non_dependent_children_households",
+        "ons/multi_family_households",
+    ]
+    assert [target.value for target in targets] == list(source_values.values())
+    assert all(target.entity is EntityType.HOUSEHOLD for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+    assert all(target.source == "ons" for target in targets)
+    assert all(target.units == "count" for target in targets)
+    assert all(target.metadata["geographic_level"] == "national" for target in targets)
+    assert all(target.metadata["geo_code"] == "GBR" for target in targets)
+
+    lone_under_65, _, unrelated, _, couple_children, _, _, lone_parent, _, multi = (
+        targets
+    )
+    assert [(f.feature, f.operator, f.value) for f in lone_under_65.filters] == [
+        ("family_type", FilterOperator.EQ, "SINGLE"),
+        ("num_children", FilterOperator.EQ, 0),
+        ("age", FilterOperator.LT, 65),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in unrelated.filters] == [
+        ("family_type", FilterOperator.EQ, "SINGLE"),
+        ("num_children", FilterOperator.EQ, 0),
+        ("household_person_count", FilterOperator.GT, 1),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in couple_children.filters] == [
+        ("family_type", FilterOperator.EQ, "COUPLE_WITH_CHILDREN"),
+        ("num_children", FilterOperator.GTE, 1),
+        ("num_children", FilterOperator.LTE, 2),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in lone_parent.filters] == [
+        ("family_type", FilterOperator.EQ, "LONE_PARENT"),
+        ("num_children", FilterOperator.GT, 0),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in multi.filters] == [
+        ("household_num_benunits", FilterOperator.GT, 1),
+    ]
 
 
 def test_arch_provider_maps_ehs_social_rent_rate_to_pe_target(
