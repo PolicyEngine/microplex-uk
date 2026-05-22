@@ -170,6 +170,11 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "council_tax_band",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_housing.dwelling_count": UKArchConceptMapping(
+        "ons/tenure",
+        "tenure_type",
+        aggregation=TargetAggregation.COUNT,
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -771,6 +776,23 @@ def _constraint_filters(
                     value=value,
                 )
             )
+        elif variable == "tenure_type" and operator == "==":
+            if value == "SOCIAL_RENT":
+                filters.append(
+                    TargetFilter(
+                        feature="tenure_type",
+                        operator="in",
+                        value=("RENT_FROM_COUNCIL", "RENT_FROM_HA"),
+                    )
+                )
+            else:
+                filters.append(
+                    TargetFilter(
+                        feature="tenure_type",
+                        operator="==",
+                        value=value,
+                    )
+                )
     if concept in {
         "uk_student_support.maintenance_loan_recipients",
         "uk_student_support.targeted_support_recipients",
@@ -877,6 +899,8 @@ def _target_name_for_arch_fact(
             return _council_tax_target_name(base_name, geography_id, row)
         if base_name == "hmrc/spi_income_band":
             return _spi_income_band_target_name(base_name, row, target_variable)
+        if base_name == "ons/tenure":
+            return _tenure_target_name(base_name, row)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -984,6 +1008,20 @@ def _council_tax_target_name(
     else:
         return base_name
     return f"{base_name}/{region}/{suffix}"
+
+
+def _tenure_target_name(base_name: str, row: Mapping[str, Any]) -> str:
+    layout = _mapping_value(row.get("layout"))
+    measure_id = str(layout.get("measure_id") or "")
+    suffixes = {
+        "owned_outright": "tenure_england_owned_outright",
+        "owned_with_mortgage": "tenure_england_owned_with_mortgage",
+        "private_rent": "tenure_england_rented_privately",
+        "social_rent": "tenure_england_social_rent",
+        "total": "tenure_england_total",
+    }
+    suffix = suffixes.get(measure_id)
+    return f"ons/{suffix}" if suffix else base_name
 
 
 def _student_loan_plan_value(plan: str) -> str:

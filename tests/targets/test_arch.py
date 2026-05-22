@@ -409,6 +409,41 @@ def _hmrc_spi_income_band_fact(
     return row
 
 
+def _ons_tenure_fact(*, measure_id: str, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_housing.dwelling_count",
+        value=value,
+        geography_id="E92000001",
+        source_concept=f"ons.spree_{measure_id}_dwelling_stock",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["entity"] = {"name": "dwelling", "role": "dwelling_stock"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["aggregation"] = {"method": "count"}
+    row["layout"] = {
+        "source_row_id": "england",
+        "measure_id": measure_id,
+    }
+    tenure_values = {
+        "owned_outright": "OWNED_OUTRIGHT",
+        "owned_with_mortgage": "OWNED_WITH_MORTGAGE",
+        "private_rent": "RENT_PRIVATELY",
+        "social_rent": "SOCIAL_RENT",
+    }
+    row["universe_constraints"] = {"domain": "uk_housing"}
+    if measure_id in tenure_values:
+        row["universe_constraints"]["constraints"] = [
+            {
+                "variable": "tenure_type",
+                "operator": "==",
+                "value": tenure_values[measure_id],
+            }
+        ]
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -911,6 +946,59 @@ def test_arch_provider_maps_hmrc_spi_income_band_targets(tmp_path: Path) -> None
         property_income.metadata["target_adjustment"]
         == "policyengine_property_income_scale_1_9"
     )
+
+
+def test_arch_provider_maps_ons_tenure_counts(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_tenure_fact(
+                measure_id="owned_with_mortgage",
+                value=6_986_996,
+            ),
+            _ons_tenure_fact(
+                measure_id="social_rent",
+                value=4_274_613,
+            ),
+            _ons_tenure_fact(
+                measure_id="total",
+                value=25_616_116,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2024)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "ons/tenure_england_owned_with_mortgage",
+        "ons/tenure_england_social_rent",
+        "ons/tenure_england_total",
+    ]
+    assert all(target.entity is EntityType.HOUSEHOLD for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+
+    mortgage, social_rent, total = targets
+    assert [(f.feature, f.operator, f.value) for f in mortgage.filters] == [
+        ("country", FilterOperator.EQ, "ENGLAND"),
+        ("tenure_type", FilterOperator.EQ, "OWNED_WITH_MORTGAGE"),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in social_rent.filters] == [
+        ("country", FilterOperator.EQ, "ENGLAND"),
+        (
+            "tenure_type",
+            FilterOperator.IN,
+            ("RENT_FROM_COUNCIL", "RENT_FROM_HA"),
+        ),
+    ]
+    assert total.filters[0].feature == "country"
+    assert total.filters[0].value == "ENGLAND"
+    assert len(total.filters) == 1
+    assert total.metadata["geo_code"] == "ENGLAND"
+    assert total.metadata["source_geo_code"] == "E92000001"
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:
