@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -411,6 +411,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             specs.append(target)
         specs.extend(self._slc_repayment_rollup_targets(rows))
         specs.extend(self._benefit_cap_total_reduction_rollup_targets(rows))
+        specs.extend(self._salary_sacrifice_relief_projection_targets(rows))
 
         selected_specs: list[TargetSpec] = []
         for target in specs:
@@ -762,6 +763,46 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             )
         return targets
 
+    def _salary_sacrifice_relief_projection_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if (
+            "uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice"
+            not in self.concept_mappings
+            and "uk_pension_tax_relief.nics_relief_from_salary_sacrifice"
+            not in self.concept_mappings
+        ):
+            return []
+
+        targets: list[TargetSpec] = []
+        for row in rows:
+            if not _is_salary_sacrifice_relief_fact(row):
+                continue
+            base_target = self._fact_to_target_spec(row)
+            if base_target is None or base_target.period != _HMRC_RELIEF_BASE_YEAR:
+                continue
+            source_period = _mapping_value(row.get("period"))
+            for year in _HMRC_RELIEF_PROJECTION_YEARS:
+                factor = _HMRC_RELIEF_GROWTH ** (year - _HMRC_RELIEF_BASE_YEAR)
+                metadata = {
+                    **base_target.metadata,
+                    "source_value": _numeric_value(row.get("value")),
+                    "source_period_value": source_period.get("value"),
+                    "target_base_year": _HMRC_RELIEF_BASE_YEAR,
+                    "target_growth_rate": _HMRC_RELIEF_GROWTH,
+                    "target_adjustment": "policyengine_salary_sacrifice_relief_growth_3_percent_from_2024_base",
+                }
+                targets.append(
+                    replace(
+                        base_target,
+                        value=base_target.value * factor,
+                        period=year,
+                        metadata=metadata,
+                    )
+                )
+        return targets
+
 
 def _as_string_tuple(value: object) -> tuple[str, ...]:
     if value is None:
@@ -903,6 +944,9 @@ _EHS_SOCIAL_RENT_WEEKS_PER_YEAR = 52
 _EHS_SOCIAL_RENT_HOUSEHOLD_BASE = 5_000_000
 _PRHI_PRIVATE_RENT_MONTHS_PER_YEAR = 12
 _PRHI_PRIVATE_RENT_HOUSEHOLD_BASE = 5_400_000
+_HMRC_RELIEF_BASE_YEAR = 2024
+_HMRC_RELIEF_GROWTH = 1.03
+_HMRC_RELIEF_PROJECTION_YEARS = range(2025, 2032)
 
 
 def _microplex_geography_code(
@@ -1134,6 +1178,13 @@ def _is_supported_arch_fact(
     if mapping.name == "dwp/uc/two_child_limit":
         return _dwp_two_child_limit_profile(row) is not None
     return True
+
+
+def _is_salary_sacrifice_relief_fact(row: Mapping[str, Any]) -> bool:
+    return _arch_consumer_fact_concept(row) in {
+        "uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice",
+        "uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
+    }
 
 
 def _dwp_benefit_claimant_profile(

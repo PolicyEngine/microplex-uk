@@ -1071,6 +1071,50 @@ def test_arch_provider_maps_salary_sacrifice_relief_tax_year(tmp_path: Path) -> 
     assert all(target.period == 2024 for target in targets)
 
 
+def test_arch_provider_projects_salary_sacrifice_relief_targets(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice",
+                source_row_id="higher_rate",
+                value=4_400_000_000,
+            ),
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
+                source_row_id="class_1_primary_employee",
+                value=1_200_000_000,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025, provider_filters={"sources": ["hmrc"]})
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "hmrc/salary_sacrifice_it_relief_higher_rate",
+        "hmrc/salary_sacrifice_employee_nics_relief",
+    ]
+    assert [target.value for target in targets] == [
+        pytest.approx(4_532_000_000),
+        pytest.approx(1_236_000_000),
+    ]
+    assert all(target.period == 2025 for target in targets)
+    assert all(target.metadata["source_period_value"] == "2023-24" for target in targets)
+    assert all(target.metadata["source_value"] > 0 for target in targets)
+    assert all(target.metadata["target_base_year"] == 2024 for target in targets)
+    assert all(target.metadata["target_growth_rate"] == 1.03 for target in targets)
+    assert all(
+        target.metadata["target_adjustment"]
+        == "policyengine_salary_sacrifice_relief_growth_3_percent_from_2024_base"
+        for target in targets
+    )
+
+
 def test_arch_provider_maps_private_school_student_count(tmp_path: Path) -> None:
     facts_path = tmp_path / "consumer_facts.jsonl"
     _write_jsonl(
