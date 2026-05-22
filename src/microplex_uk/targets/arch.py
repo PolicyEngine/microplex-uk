@@ -155,6 +155,45 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "hmrc/salary_sacrifice_nics_relief",
         "ni_employee",
     ),
+    "uk_student_loans.borrowers_liable_to_repay": UKArchConceptMapping(
+        "slc/borrowers_liable",
+        "student_loan_plan",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_student_loans.borrowers_above_repayment_threshold": UKArchConceptMapping(
+        "slc/borrowers_above_threshold",
+        "student_loan_plan",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_student_support.maintenance_loan_recipients": UKArchConceptMapping(
+        "slc/maintenance_loan_recipients",
+        "maintenance_loan",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_student_support.maintenance_loan_amount_paid": UKArchConceptMapping(
+        "slc/maintenance_loan_spend",
+        "maintenance_loan",
+        entity=EntityType.PERSON,
+    ),
+    "uk_student_support.targeted_support_recipients": UKArchConceptMapping(
+        "slc/targeted_support_recipients",
+        "targeted_support",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_student_support.targeted_support_amount_awarded": UKArchConceptMapping(
+        "slc/targeted_support_spend",
+        "targeted_support",
+        entity=EntityType.PERSON,
+    ),
+    "uk_student_loans.net_repayments_posted": UKArchConceptMapping(
+        "slc/student_loan_repayment",
+        "student_loan_repayment",
+        entity=EntityType.PERSON,
+    ),
 }
 
 
@@ -182,11 +221,18 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         geographic_levels = _as_string_tuple(provider_filters.get("geographic_levels"))
         concepts = _as_string_tuple(provider_filters.get("concepts"))
 
+        rows = [fact.row for fact in load_arch_consumer_facts(self.paths)]
+
         specs: list[TargetSpec] = []
-        for fact in load_arch_consumer_facts(self.paths):
-            target = self._fact_to_target_spec(fact.row)
+        for row in rows:
+            target = self._fact_to_target_spec(row)
             if target is None:
                 continue
+            specs.append(target)
+        specs.extend(self._slc_repayment_rollup_targets(rows))
+
+        selected_specs: list[TargetSpec] = []
+        for target in specs:
             if period is not None and target.period != period:
                 continue
             if variables and target.metadata["variable"] not in variables:
@@ -197,10 +243,10 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 continue
             if concepts and target.metadata["concept"] not in concepts:
                 continue
-            specs.append(target)
+            selected_specs.append(target)
 
         return apply_target_query(
-            TargetSet(specs),
+            TargetSet(selected_specs),
             TargetQuery(
                 period=query.period,
                 entity=query.entity,
@@ -216,6 +262,8 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         mapping = self.concept_mappings.get(concept)
         if mapping is None:
             return None
+        if _is_slc_repayment_rollup_component(row):
+            return None
 
         geography = _mapping_value(row.get("geography"))
         source = _mapping_value(row.get("source"))
@@ -226,6 +274,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
 
         geography_level = _microplex_geographic_level(geography)
         geography_id = geography.get("id")
+        microplex_geo_code = _microplex_geography_code(geography_level, geography_id)
         filters = (
             *_geography_filters(geography_level, geography_id),
             *_constraint_filters(row, target_variable),
@@ -254,8 +303,10 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             metadata={
                 "variable": target_variable,
                 "geographic_level": geography_level,
-                "geo_code": geography_id,
-                "geo_name": geography.get("name"),
+                "geo_code": microplex_geo_code,
+                "geo_name": geography.get("name")
+                or _microplex_geography_name(geography_id),
+                "source_geo_code": geography_id,
                 "concept": concept,
                 "source_concept": concept_alignment.get("source_concept")
                 or observed_measure.get("source_concept"),
@@ -270,6 +321,130 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 "schema_version": row.get("schema_version"),
             },
         )
+
+    def _slc_repayment_rollup_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_student_loans.net_repayments_posted" not in self.concept_mappings:
+            return []
+        component_rows = [
+            row for row in rows if _is_slc_repayment_rollup_component(row)
+        ]
+        if not component_rows:
+            return []
+
+        groups = {
+            "plan_2": ("plan_2_full_time", "plan_2_part_time"),
+            "postgraduate": ("postgraduate_masters", "postgraduate_doctoral"),
+            "plan_5": ("plan_5_full_time", "plan_5_part_time"),
+        }
+        grouped_rows: dict[tuple[object, object, object], list[Mapping[str, Any]]] = {}
+        for row in component_rows:
+            period = _mapping_value(row.get("period"))
+            geography = _mapping_value(row.get("geography"))
+            key = (period.get("type"), period.get("value"), geography.get("id"))
+            grouped_rows.setdefault(key, []).append(row)
+
+        targets: list[TargetSpec] = []
+        for group in grouped_rows.values():
+            by_measure = {
+                str(_mapping_value(row.get("layout")).get("measure_id")): row
+                for row in group
+            }
+            for plan, measure_ids in groups.items():
+                if any(measure_id not in by_measure for measure_id in measure_ids):
+                    continue
+                components = [by_measure[measure_id] for measure_id in measure_ids]
+                first = components[0]
+                geography = _mapping_value(first.get("geography"))
+                source = _mapping_value(first.get("source"))
+                observed_measure = _mapping_value(first.get("observed_measure"))
+                concept_alignment = _mapping_value(first.get("concept_alignment"))
+                geography_level = _microplex_geographic_level(geography)
+                geography_id = geography.get("id")
+                country_slug = _UK_COUNTRY_TO_TARGET_SLUG.get(str(geography_id))
+                if country_slug is None:
+                    continue
+                microplex_geo_code = _microplex_geography_code(
+                    geography_level,
+                    geography_id,
+                )
+                source_name = str(
+                    source.get("source_name")
+                    or observed_measure.get("source_name")
+                    or "arch"
+                )
+                lineage_records = tuple(
+                    _mapping_value(component.get("lineage")).get("source_record_id")
+                    for component in components
+                )
+                source_cell_keys = tuple(
+                    cell_key
+                    for component in components
+                    for cell_key in (
+                        _mapping_value(component.get("lineage")).get("source_cell_keys")
+                        or ()
+                    )
+                )
+                source_row_keys = tuple(
+                    row_key
+                    for component in components
+                    for row_key in (
+                        _mapping_value(component.get("lineage")).get("source_row_keys")
+                        or ()
+                    )
+                )
+                target_name = f"slc/student_loan_repayment/{country_slug}/{plan}"
+                targets.append(
+                    TargetSpec(
+                        name=target_name,
+                        entity=EntityType.PERSON,
+                        value=sum(
+                            _numeric_value(component.get("value"))
+                            for component in components
+                        ),
+                        period=_arch_consumer_fact_period(first),
+                        measure="student_loan_repayment",
+                        aggregation=TargetAggregation.SUM,
+                        filters=(
+                            *_geography_filters(geography_level, geography_id),
+                            TargetFilter(
+                                feature="student_loan_plan",
+                                operator="==",
+                                value=_student_loan_plan_value(plan),
+                            ),
+                        ),
+                        source=source_name,
+                        units=observed_measure.get("unit"),
+                        metadata={
+                            "variable": "student_loan_repayment",
+                            "geographic_level": geography_level,
+                            "geo_code": microplex_geo_code,
+                            "geo_name": geography.get("name")
+                            or _microplex_geography_name(geography_id),
+                            "source_geo_code": geography_id,
+                            "concept": "uk_student_loans.net_repayments_posted",
+                            "source_concept": concept_alignment.get("source_concept")
+                            or observed_measure.get("source_concept"),
+                            "source_table": source.get("source_table")
+                            or observed_measure.get("source_table"),
+                            "source_url": source.get("url"),
+                            "source_record_id": None,
+                            "source_record_ids": lineage_records,
+                            "source_cell_keys": source_cell_keys,
+                            "source_row_keys": source_row_keys,
+                            "component_measure_ids": measure_ids,
+                            "rollup": True,
+                            "forecast_vintage": source.get("vintage"),
+                            "period_type": _mapping_value(first.get("period")).get(
+                                "type"
+                            ),
+                            "schema_version": first.get("schema_version"),
+                        },
+                    )
+                )
+        return targets
 
 
 def _as_string_tuple(value: object) -> tuple[str, ...]:
@@ -294,7 +469,7 @@ def _arch_consumer_fact_period(row: Mapping[str, Any]) -> int:
     value = period["value"]
     if period.get("type") == "month" and isinstance(value, str):
         return int(value.split("-", maxsplit=1)[0])
-    if period.get("type") == "tax_year" and isinstance(value, str):
+    if period.get("type") in {"fiscal_year", "tax_year"} and isinstance(value, str):
         return _tax_year_string_to_period(value)
     return int(value)
 
@@ -318,6 +493,57 @@ def _microplex_geographic_level(geography: Mapping[str, Any]) -> str:
     return level
 
 
+_UK_COUNTRY_GSS_TO_MICROPLEX = {
+    "E92000001": "ENGLAND",
+    "S92000003": "SCOTLAND",
+    "W92000004": "WALES",
+    "N92000002": "NORTHERN_IRELAND",
+}
+
+_UK_COUNTRY_GSS_TO_NAME = {
+    "E92000001": "England",
+    "S92000003": "Scotland",
+    "W92000004": "Wales",
+    "N92000002": "Northern Ireland",
+}
+
+_UK_COUNTRY_TO_TARGET_SLUG = {
+    "E92000001": "england",
+    "S92000003": "scotland",
+    "W92000004": "wales",
+    "N92000002": "northern_ireland",
+}
+
+_STUDENT_LOAN_PLAN_VALUES = {
+    "plan_1": "PLAN_1",
+    "plan_2": "PLAN_2",
+    "plan_5": "PLAN_5",
+    "postgraduate": "POSTGRADUATE",
+}
+
+_SLC_REPAYMENT_ROLLUP_COMPONENTS = {
+    "plan_2_full_time",
+    "plan_2_part_time",
+    "postgraduate_masters",
+    "postgraduate_doctoral",
+    "plan_5_full_time",
+    "plan_5_part_time",
+}
+
+
+def _microplex_geography_code(
+    geography_level: str,
+    geography_id: object,
+) -> object:
+    if geography_level == "country":
+        return _UK_COUNTRY_GSS_TO_MICROPLEX.get(str(geography_id), geography_id)
+    return geography_id
+
+
+def _microplex_geography_name(geography_id: object) -> str | None:
+    return _UK_COUNTRY_GSS_TO_NAME.get(str(geography_id))
+
+
 def _geography_filters(
     geography_level: str,
     geography_id: object,
@@ -326,13 +552,20 @@ def _geography_filters(
         return ()
     if geography_level not in {"country", "region", "constituency", "local_authority"}:
         return ()
-    return (TargetFilter(feature=geography_level, operator="==", value=geography_id),)
+    return (
+        TargetFilter(
+            feature=geography_level,
+            operator="==",
+            value=_microplex_geography_code(geography_level, geography_id),
+        ),
+    )
 
 
 def _constraint_filters(
     row: Mapping[str, Any],
     target_variable: str,
 ) -> tuple[TargetFilter, ...]:
+    concept = _arch_consumer_fact_concept(row)
     universe_constraints = _mapping_value(row.get("universe_constraints"))
     filters: list[TargetFilter] = []
     amount_filters: list[TargetFilter] = []
@@ -365,6 +598,36 @@ def _constraint_filters(
             and target_variable == "attends_private_school"
         ):
             filters.append(TargetFilter(feature=target_variable, operator="==", value=True))
+        elif (
+            variable == "uk_student_loans.repayment_plan"
+            and operator == "=="
+            and target_variable in {"student_loan_plan", "student_loan_repayment"}
+        ):
+            filters.append(
+                TargetFilter(
+                    feature="student_loan_plan",
+                    operator="==",
+                    value=_student_loan_plan_value(str(value)),
+                )
+            )
+        elif (
+            variable == "uk_student_loans.borrower_status"
+            and operator == "=="
+            and value == "above_repayment_threshold"
+            and target_variable == "student_loan_plan"
+        ):
+            filters.append(
+                TargetFilter(
+                    feature="student_loan_repayments",
+                    operator=">",
+                    value=0,
+                )
+            )
+    if concept in {
+        "uk_student_support.maintenance_loan_recipients",
+        "uk_student_support.targeted_support_recipients",
+    }:
+        filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
     return (*filters, *amount_filters)
 
 
@@ -372,9 +635,18 @@ def _target_variable_for_arch_fact(
     mapping: UKArchConceptMapping,
     row: Mapping[str, Any],
 ) -> str:
+    layout = _mapping_value(row.get("layout"))
+    if mapping.name in {
+        "slc/targeted_support_recipients",
+        "slc/targeted_support_spend",
+    }:
+        variables = {
+            "adult_dependants_grant": "adult_dependants_grant",
+            "parents_learning_allowance": "parents_learning_allowance",
+        }
+        return variables.get(str(layout.get("source_row_id")), mapping.variable)
     if mapping.name != "hmrc/salary_sacrifice_nics_relief":
         return mapping.variable
-    layout = _mapping_value(row.get("layout"))
     source_row_id = str(layout.get("source_row_id"))
     if source_row_id == "class_1_secondary_employer":
         return "ni_employer"
@@ -413,6 +685,24 @@ def _target_name_for_arch_fact(
                 return "hmrc/salary_sacrifice_employer_nics_relief"
             if source_row_id == "class_1_primary_employee":
                 return "hmrc/salary_sacrifice_employee_nics_relief"
+        if base_name == "slc/borrowers_liable":
+            layout = _mapping_value(row.get("layout"))
+            plan = str(layout.get("source_row_id"))
+            return f"slc/{plan}_borrowers_liable"
+        if base_name == "slc/borrowers_above_threshold":
+            layout = _mapping_value(row.get("layout"))
+            plan = str(layout.get("source_row_id"))
+            return f"slc/{plan}_borrowers_above_threshold"
+        if base_name == "slc/targeted_support_recipients":
+            layout = _mapping_value(row.get("layout"))
+            source_row_id = str(layout.get("source_row_id"))
+            return f"slc/{source_row_id}_recipients"
+        if base_name == "slc/targeted_support_spend":
+            layout = _mapping_value(row.get("layout"))
+            source_row_id = str(layout.get("source_row_id"))
+            return f"slc/{source_row_id}_spend"
+        if base_name == "slc/student_loan_repayment":
+            return _slc_repayment_target_name(base_name, geography_id, row)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -421,6 +711,32 @@ def _target_name_for_arch_fact(
     }
     suffix = country_suffixes.get(str(geography_id))
     return f"{base_name}_{suffix}" if suffix else base_name
+
+
+def _student_loan_plan_value(plan: str) -> str:
+    return _STUDENT_LOAN_PLAN_VALUES.get(plan, plan)
+
+
+def _slc_repayment_target_name(
+    base_name: str,
+    geography_id: object,
+    row: Mapping[str, Any],
+) -> str:
+    layout = _mapping_value(row.get("layout"))
+    measure_id = str(layout.get("measure_id"))
+    country_slug = _UK_COUNTRY_TO_TARGET_SLUG.get(str(geography_id))
+    if measure_id == "total_higher_education" and country_slug:
+        return f"{base_name}/{country_slug}"
+    if str(geography_id) == "E92000001" and measure_id == "plan_1":
+        return f"{base_name}/england/plan_1"
+    return f"{base_name}/{measure_id}"
+
+
+def _is_slc_repayment_rollup_component(row: Mapping[str, Any]) -> bool:
+    if _arch_consumer_fact_concept(row) != "uk_student_loans.net_repayments_posted":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    return str(layout.get("measure_id")) in _SLC_REPAYMENT_ROLLUP_COMPONENTS
 
 
 def _numeric_value(value: object) -> float:

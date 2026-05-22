@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from microplex.core import EntityType
 from microplex.targets import FilterOperator, TargetAggregation, TargetQuery
 
@@ -140,6 +141,133 @@ def _private_school_pupil_fact(*, value: float) -> dict:
             },
         ],
     }
+    return row
+
+
+def _slc_borrower_fact(
+    *,
+    concept: str,
+    plan: str,
+    borrower_status: str,
+    value: float,
+) -> dict:
+    row = _consumer_fact(
+        concept=concept,
+        value=value,
+        geography_id="E92000001",
+        source_concept=f"slc.{concept.rsplit('.', maxsplit=1)[-1]}",
+    )
+    row["aggregation"] = {"method": "count"}
+    row["entity"] = {"name": "person", "role": "student_loan_borrower"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "slc"
+    row["observed_measure"]["source_name"] = "slc"
+    row["layout"] = {
+        "source_row_id": plan,
+        "measure_id": "borrower_count",
+        "record_set_id": f"slc_student_loan_forecasts.cy2025.{borrower_status}",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_student_loans",
+        "constraints": [
+            {
+                "variable": "uk_student_loans.borrower_status",
+                "operator": "==",
+                "value": borrower_status,
+            },
+            {
+                "variable": "uk_student_loans.repayment_plan",
+                "operator": "==",
+                "value": plan,
+            },
+        ],
+    }
+    return row
+
+
+def _slc_student_support_fact(
+    *,
+    concept: str,
+    source_row_id: str,
+    measure_id: str,
+    value: float,
+    unit: str = "gbp",
+) -> dict:
+    row = _consumer_fact(
+        concept=concept,
+        value=value,
+        geography_id="E92000001",
+        source_concept=f"slc.{concept.rsplit('.', maxsplit=1)[-1]}",
+    )
+    row["entity"] = {"name": "person", "role": "full_time_applicant"}
+    row["observed_measure"]["unit"] = unit
+    row["source"]["source_name"] = "slc"
+    row["observed_measure"]["source_name"] = "slc"
+    row["layout"] = {
+        "source_row_id": source_row_id,
+        "measure_id": measure_id,
+        "record_set_id": f"slc_student_support.cy2025.{measure_id}",
+    }
+    if source_row_id != "all":
+        row["universe_constraints"] = {
+            "domain": "uk_student_support",
+            "constraints": [
+                {
+                    "variable": "uk_student_support.product",
+                    "operator": "==",
+                    "value": source_row_id,
+                }
+            ],
+        }
+    return row
+
+
+def _slc_repayment_fact(
+    *,
+    measure_id: str,
+    value: float,
+    geography_id: str = "E92000001",
+    repayment_plan: str | None = None,
+    course_mode: str | None = None,
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_student_loans.net_repayments_posted",
+        value=value,
+        geography_id=geography_id,
+        source_concept="slc.net_repayments_posted_during_financial_year_by_repayment_plan",
+    )
+    row["period"] = {"type": "fiscal_year", "value": "2024-25"}
+    row["entity"] = {"name": "person", "role": "student_loan_borrower"}
+    row["observed_measure"]["unit"] = "gbp"
+    row["source"]["source_name"] = "slc"
+    row["observed_measure"]["source_name"] = "slc"
+    row["layout"] = {
+        "source_row_id": "all",
+        "measure_id": measure_id,
+        "record_set_id": "slc_student_loans.fy2024_25.repayments",
+    }
+    constraints = []
+    if course_mode is not None:
+        constraints.append(
+            {
+                "variable": "uk_student_loans.course_mode",
+                "operator": "==",
+                "value": course_mode,
+            }
+        )
+    if repayment_plan is not None:
+        constraints.append(
+            {
+                "variable": "uk_student_loans.repayment_plan",
+                "operator": "==",
+                "value": repayment_plan,
+            }
+        )
+    row["universe_constraints"] = {"domain": "uk_student_loans"}
+    if constraints:
+        row["universe_constraints"]["constraints"] = constraints
+    row["lineage"]["source_record_id"] = f"slc.repayments.{measure_id}"
+    row["lineage"]["source_cell_keys"] = [f"cell-{measure_id}"]
     return row
 
 
@@ -319,6 +447,180 @@ def test_arch_provider_maps_private_school_student_count(tmp_path: Path) -> None
     assert (
         target.metadata["source_concept"]
         == "isc.census_2024.isc_member_school_pupils"
+    )
+
+
+def test_arch_provider_maps_slc_borrower_counts(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _slc_borrower_fact(
+                concept="uk_student_loans.borrowers_liable_to_repay",
+                plan="plan_2",
+                borrower_status="liable_to_repay",
+                value=8_940_000,
+            ),
+            _slc_borrower_fact(
+                concept="uk_student_loans.borrowers_above_repayment_threshold",
+                plan="plan_5",
+                borrower_status="above_repayment_threshold",
+                value=0,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "slc/plan_2_borrowers_liable",
+        "slc/plan_5_borrowers_above_threshold",
+    ]
+    assert all(target.entity is EntityType.PERSON for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+
+    liable, above_threshold = targets
+    assert liable.filters[0].feature == "country"
+    assert liable.filters[0].value == "ENGLAND"
+    assert liable.filters[1].feature == "student_loan_plan"
+    assert liable.filters[1].operator is FilterOperator.EQ
+    assert liable.filters[1].value == "PLAN_2"
+    assert above_threshold.filters[1].feature == "student_loan_repayments"
+    assert above_threshold.filters[1].operator is FilterOperator.GT
+    assert above_threshold.filters[2].value == "PLAN_5"
+    assert liable.metadata["geo_code"] == "ENGLAND"
+    assert liable.metadata["source_geo_code"] == "E92000001"
+
+
+def test_arch_provider_maps_slc_student_support_targets(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _slc_student_support_fact(
+                concept="uk_student_support.maintenance_loan_recipients",
+                source_row_id="all",
+                measure_id="recipients",
+                value=1_159_761,
+                unit="count",
+            ),
+            _slc_student_support_fact(
+                concept="uk_student_support.maintenance_loan_amount_paid",
+                source_row_id="all",
+                measure_id="amount_paid",
+                value=8_591_659_718,
+            ),
+            _slc_student_support_fact(
+                concept="uk_student_support.targeted_support_recipients",
+                source_row_id="adult_dependants_grant",
+                measure_id="recipients",
+                value=18_611,
+                unit="count",
+            ),
+            _slc_student_support_fact(
+                concept="uk_student_support.targeted_support_amount_awarded",
+                source_row_id="parents_learning_allowance",
+                measure_id="amount_awarded",
+                value=181_421_659,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "slc/maintenance_loan_recipients",
+        "slc/maintenance_loan_spend",
+        "slc/adult_dependants_grant_recipients",
+        "slc/parents_learning_allowance_spend",
+    ]
+    assert [target.measure for target in targets] == [
+        None,
+        "maintenance_loan",
+        None,
+        "parents_learning_allowance",
+    ]
+    assert [target.metadata["variable"] for target in targets] == [
+        "maintenance_loan",
+        "maintenance_loan",
+        "adult_dependants_grant",
+        "parents_learning_allowance",
+    ]
+    assert targets[0].filters[1].feature == "maintenance_loan"
+    assert targets[0].filters[1].operator is FilterOperator.GT
+    assert targets[2].filters[1].feature == "adult_dependants_grant"
+    assert targets[2].filters[1].operator is FilterOperator.GT
+    assert targets[1].entity is EntityType.PERSON
+
+
+def test_arch_provider_rolls_up_slc_repayment_components(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _slc_repayment_fact(
+                measure_id="total_higher_education",
+                value=5_018_231_834.95,
+            ),
+            _slc_repayment_fact(
+                measure_id="plan_1",
+                value=1_852_699_178.55,
+                repayment_plan="plan_1",
+            ),
+            _slc_repayment_fact(
+                measure_id="plan_2_full_time",
+                value=2_683_104_312.03,
+                repayment_plan="plan_2",
+                course_mode="full_time",
+            ),
+            _slc_repayment_fact(
+                measure_id="plan_2_part_time",
+                value=95_149_049.61,
+                repayment_plan="plan_2",
+                course_mode="part_time",
+            ),
+            _slc_repayment_fact(
+                measure_id="total_higher_education",
+                value=203_305_148.38,
+                geography_id="S92000003",
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "slc/student_loan_repayment/england",
+        "slc/student_loan_repayment/england/plan_1",
+        "slc/student_loan_repayment/scotland",
+        "slc/student_loan_repayment/england/plan_2",
+    ]
+
+    england_total, plan_1, scotland, plan_2 = targets
+    assert england_total.period == 2025
+    assert england_total.filters[0].value == "ENGLAND"
+    assert plan_1.filters[1].feature == "student_loan_plan"
+    assert plan_1.filters[1].value == "PLAN_1"
+    assert scotland.filters[0].value == "SCOTLAND"
+    assert scotland.metadata["source_geo_code"] == "S92000003"
+    assert plan_2.value == pytest.approx(2_778_253_361.64)
+    assert plan_2.filters[0].value == "ENGLAND"
+    assert plan_2.filters[1].value == "PLAN_2"
+    assert plan_2.metadata["rollup"] is True
+    assert plan_2.metadata["component_measure_ids"] == (
+        "plan_2_full_time",
+        "plan_2_part_time",
+    )
+    assert plan_2.metadata["source_record_ids"] == (
+        "slc.repayments.plan_2_full_time",
+        "slc.repayments.plan_2_part_time",
     )
 
 
