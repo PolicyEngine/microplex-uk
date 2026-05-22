@@ -141,6 +141,14 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         aggregation=TargetAggregation.COUNT,
         entity=EntityType.PERSON,
     ),
+    "uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice": UKArchConceptMapping(
+        "hmrc/salary_sacrifice_it_relief",
+        "income_tax",
+    ),
+    "uk_pension_tax_relief.nics_relief_from_salary_sacrifice": UKArchConceptMapping(
+        "hmrc/salary_sacrifice_nics_relief",
+        "ni_employee",
+    ),
 }
 
 
@@ -169,9 +177,11 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         concepts = _as_string_tuple(provider_filters.get("concepts"))
 
         specs: list[TargetSpec] = []
-        for fact in load_arch_consumer_facts(self.paths, period=period):
+        for fact in load_arch_consumer_facts(self.paths):
             target = self._fact_to_target_spec(fact.row)
             if target is None:
+                continue
+            if period is not None and target.period != period:
                 continue
             if variables and target.metadata["variable"] not in variables:
                 continue
@@ -206,12 +216,13 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         observed_measure = _mapping_value(row.get("observed_measure"))
         concept_alignment = _mapping_value(row.get("concept_alignment"))
         lineage = _mapping_value(row.get("lineage"))
+        target_variable = _target_variable_for_arch_fact(mapping, row)
 
         geography_level = _microplex_geographic_level(geography)
         geography_id = geography.get("id")
         filters = (
             *_geography_filters(geography_level, geography_id),
-            *_constraint_filters(row, mapping),
+            *_constraint_filters(row, target_variable),
         )
         source_name = str(
             source.get("source_name")
@@ -228,14 +239,14 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             measure=(
                 None
                 if mapping.aggregation is TargetAggregation.COUNT
-                else mapping.variable
+                else target_variable
             ),
             aggregation=mapping.aggregation,
             filters=filters,
             source=source_name,
             units=observed_measure.get("unit"),
             metadata={
-                "variable": mapping.variable,
+                "variable": target_variable,
                 "geographic_level": geography_level,
                 "geo_code": geography_id,
                 "geo_name": geography.get("name"),
@@ -277,7 +288,20 @@ def _arch_consumer_fact_period(row: Mapping[str, Any]) -> int:
     value = period["value"]
     if period.get("type") == "month" and isinstance(value, str):
         return int(value.split("-", maxsplit=1)[0])
+    if period.get("type") == "tax_year" and isinstance(value, str):
+        return _tax_year_string_to_period(value)
     return int(value)
+
+
+def _tax_year_string_to_period(value: str) -> int:
+    if " to " in value:
+        return int(value.rsplit(" to ", maxsplit=1)[1])
+    start, separator, end = value.partition("-")
+    if not separator:
+        return int(value)
+    if len(end) == 2:
+        return int(start[:2] + end)
+    return int(end)
 
 
 def _microplex_geographic_level(geography: Mapping[str, Any]) -> str:
@@ -301,7 +325,7 @@ def _geography_filters(
 
 def _constraint_filters(
     row: Mapping[str, Any],
-    mapping: UKArchConceptMapping,
+    target_variable: str,
 ) -> tuple[TargetFilter, ...]:
     universe_constraints = _mapping_value(row.get("universe_constraints"))
     filters: list[TargetFilter] = []
@@ -318,17 +342,30 @@ def _constraint_filters(
             and value is True
         ):
             filters.append(
-                TargetFilter(feature=mapping.variable, operator=">", value=0)
+                TargetFilter(feature=target_variable, operator=">", value=0)
             )
         elif variable == "salary_sacrifice.annual_pension_contribution":
             amount_filters.append(
                 TargetFilter(
-                    feature=mapping.variable,
+                    feature=target_variable,
                     operator=str(operator),
                     value=value,
                 )
             )
     return (*filters, *amount_filters)
+
+
+def _target_variable_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    row: Mapping[str, Any],
+) -> str:
+    if mapping.name != "hmrc/salary_sacrifice_nics_relief":
+        return mapping.variable
+    layout = _mapping_value(row.get("layout"))
+    source_row_id = str(layout.get("source_row_id"))
+    if source_row_id == "class_1_secondary_employer":
+        return "ni_employer"
+    return "ni_employee"
 
 
 def _target_name_for_arch_fact(
@@ -346,6 +383,23 @@ def _target_name_for_arch_fact(
             }
             suffix = suffixes.get(str(layout.get("source_row_id")))
             return f"{base_name}_{suffix}" if suffix else base_name
+        if base_name == "hmrc/salary_sacrifice_it_relief":
+            layout = _mapping_value(row.get("layout"))
+            suffixes = {
+                "total": "total",
+                "basic_rate": "basic_rate",
+                "higher_rate": "higher_rate",
+                "additional_rate": "additional_rate",
+            }
+            suffix = suffixes.get(str(layout.get("source_row_id")))
+            return f"{base_name}_{suffix}" if suffix else base_name
+        if base_name == "hmrc/salary_sacrifice_nics_relief":
+            layout = _mapping_value(row.get("layout"))
+            source_row_id = str(layout.get("source_row_id"))
+            if source_row_id == "class_1_secondary_employer":
+                return "hmrc/salary_sacrifice_employer_nics_relief"
+            if source_row_id == "class_1_primary_employee":
+                return "hmrc/salary_sacrifice_employee_nics_relief"
         return base_name
     country_suffixes = {
         "ENG": "england",

@@ -89,6 +89,30 @@ def _salary_sacrifice_count_fact(*, source_row_id: str, value: float) -> dict:
     return row
 
 
+def _salary_sacrifice_relief_fact(
+    *,
+    concept: str,
+    source_row_id: str,
+    value: float,
+) -> dict:
+    row = _consumer_fact(
+        concept=concept,
+        value=value,
+        source_concept="hmrc.value_of_relief",
+    )
+    row["period"] = {"type": "tax_year", "value": "2023-24"}
+    row["layout"] = {"source_row_id": source_row_id}
+    row["source"]["source_name"] = "hmrc"
+    row["observed_measure"]["source_name"] = "hmrc"
+    row["observed_measure"]["source_table"] = (
+        "HMRC personal pensions pension tax relief Tables 6.1 and 6.2"
+    )
+    row["source"]["source_table"] = (
+        "HMRC personal pensions pension tax relief Tables 6.1 and 6.2"
+    )
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -198,6 +222,46 @@ def test_arch_provider_maps_salary_sacrifice_count_constraints(tmp_path: Path) -
     assert above_cap.filters[1].value == 2000
     assert below_cap.filters[1].operator is FilterOperator.LTE
     assert below_cap.filters[1].value == 2000
+
+
+def test_arch_provider_maps_salary_sacrifice_relief_tax_year(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice",
+                source_row_id="higher_rate",
+                value=4_400_000_000,
+            ),
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
+                source_row_id="class_1_primary_employee",
+                value=1_200_000_000,
+            ),
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
+                source_row_id="class_1_secondary_employer",
+                value=2_900_000_000,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2024)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "hmrc/salary_sacrifice_it_relief_higher_rate",
+        "hmrc/salary_sacrifice_employee_nics_relief",
+        "hmrc/salary_sacrifice_employer_nics_relief",
+    ]
+    assert [target.measure for target in targets] == [
+        "income_tax",
+        "ni_employee",
+        "ni_employer",
+    ]
+    assert all(target.period == 2024 for target in targets)
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:
