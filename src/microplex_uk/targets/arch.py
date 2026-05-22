@@ -335,6 +335,10 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "dividend_income",
         entity=EntityType.PERSON,
     ),
+    "uk_wealth.land_value": UKArchConceptMapping(
+        "ons/land_value",
+        "land_value",
+    ),
     "uk_student_loans.borrowers_liable_to_repay": UKArchConceptMapping(
         "slc/borrowers_liable",
         "student_loan_plan",
@@ -412,6 +416,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         specs.extend(self._slc_repayment_rollup_targets(rows))
         specs.extend(self._benefit_cap_total_reduction_rollup_targets(rows))
         specs.extend(self._salary_sacrifice_relief_projection_targets(rows))
+        specs.extend(self._ons_land_value_targets(rows))
 
         selected_specs: list[TargetSpec] = []
         for target in specs:
@@ -803,6 +808,124 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 )
         return targets
 
+    def _ons_land_value_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_wealth.land_value" not in self.concept_mappings:
+            return []
+
+        targets: list[TargetSpec] = []
+        for row in rows:
+            if not _is_ons_total_land_value_fact(row):
+                continue
+            if _arch_consumer_fact_period(row) != _ONS_LAND_BASE_YEAR:
+                continue
+
+            geography = _mapping_value(row.get("geography"))
+            source = _mapping_value(row.get("source"))
+            observed_measure = _mapping_value(row.get("observed_measure"))
+            concept_alignment = _mapping_value(row.get("concept_alignment"))
+            lineage = _mapping_value(row.get("lineage"))
+            period = _mapping_value(row.get("period"))
+            source_geography_level = _microplex_geographic_level(geography)
+            source_geography_id = geography.get("id")
+            source_value = _numeric_value(row.get("value"))
+            total_land_value = _round_to_nearest(
+                source_value,
+                _ONS_LAND_TOTAL_ROUNDING_BASE,
+            )
+            source_name = str(
+                source.get("source_name")
+                or observed_measure.get("source_name")
+                or "arch"
+            )
+            source_table = source.get("source_table") or observed_measure.get(
+                "source_table"
+            )
+            source_concept = concept_alignment.get("source_concept") or (
+                observed_measure.get("source_concept")
+            )
+            source_cell_keys = tuple(lineage.get("source_cell_keys") or ())
+            source_row_keys = tuple(lineage.get("source_row_keys") or ())
+
+            value_by_variable = {
+                "household_land_value": (
+                    total_land_value * _ONS_LAND_HOUSEHOLD_SHARE
+                ),
+                "corporate_land_value": (
+                    total_land_value * _ONS_LAND_CORPORATE_SHARE
+                ),
+                "land_value": total_land_value,
+            }
+            name_by_variable = {
+                "household_land_value": "ons/household_land_value",
+                "corporate_land_value": "ons/corporate_land_value",
+                "land_value": "ons/land_value",
+            }
+            for year in _ONS_LAND_TARGET_YEARS:
+                for variable in (
+                    "household_land_value",
+                    "corporate_land_value",
+                    "land_value",
+                ):
+                    metadata = {
+                        "variable": variable,
+                        "geographic_level": "national",
+                        "geo_code": "GBR",
+                        "geo_name": _microplex_geography_name("GBR"),
+                        "source_geographic_level": source_geography_level,
+                        "source_geo_code": source_geography_id,
+                        "concept": "uk_wealth.land_value",
+                        "source_concept": source_concept,
+                        "source_table": source_table,
+                        "source_url": source.get("url"),
+                        "source_record_id": lineage.get("source_record_id"),
+                        "source_cell_keys": source_cell_keys,
+                        "source_row_keys": source_row_keys,
+                        "forecast_vintage": source.get("vintage"),
+                        "period_type": period.get("type"),
+                        "schema_version": row.get("schema_version"),
+                        "source_value": source_value,
+                        "source_period_value": period.get("value"),
+                        "target_base_year": _ONS_LAND_BASE_YEAR,
+                        "target_total_land_value": total_land_value,
+                        "target_rounding_base": _ONS_LAND_TOTAL_ROUNDING_BASE,
+                        "target_adjustment": "policyengine_2024_total_land_rounded_to_100bn_and_held_constant",
+                    }
+                    if variable != "land_value":
+                        metadata.update(
+                            {
+                                "target_share_base_year": _ONS_LAND_SHARE_BASE_YEAR,
+                                "target_sector_share": (
+                                    _ONS_LAND_HOUSEHOLD_SHARE
+                                    if variable == "household_land_value"
+                                    else _ONS_LAND_CORPORATE_SHARE
+                                ),
+                                "target_split": "policyengine_2020_household_corporate_land_shares",
+                            }
+                        )
+                    if year != _ONS_LAND_BASE_YEAR:
+                        metadata["target_projection"] = (
+                            "held_constant_from_2024_ons_total_land_value"
+                        )
+
+                    targets.append(
+                        TargetSpec(
+                            name=name_by_variable[variable],
+                            entity=EntityType.HOUSEHOLD,
+                            value=value_by_variable[variable],
+                            period=year,
+                            measure=variable,
+                            aggregation=TargetAggregation.SUM,
+                            filters=(),
+                            source=source_name,
+                            units=observed_measure.get("unit"),
+                            metadata=metadata,
+                        )
+                    )
+        return targets
+
 
 def _as_string_tuple(value: object) -> tuple[str, ...]:
     if value is None:
@@ -947,6 +1070,15 @@ _PRHI_PRIVATE_RENT_HOUSEHOLD_BASE = 5_400_000
 _HMRC_RELIEF_BASE_YEAR = 2024
 _HMRC_RELIEF_GROWTH = 1.03
 _HMRC_RELIEF_PROJECTION_YEARS = range(2025, 2032)
+_ONS_LAND_BASE_YEAR = 2024
+_ONS_LAND_TARGET_YEARS = range(2024, 2027)
+_ONS_LAND_TOTAL_ROUNDING_BASE = 100_000_000_000
+_ONS_LAND_SHARE_BASE_YEAR = 2020
+_ONS_LAND_2020_HOUSEHOLD = 4_309_138_000_000
+_ONS_LAND_2020_CORPORATE = 1_757_818_000_000
+_ONS_LAND_2020_TOTAL = _ONS_LAND_2020_HOUSEHOLD + _ONS_LAND_2020_CORPORATE
+_ONS_LAND_HOUSEHOLD_SHARE = _ONS_LAND_2020_HOUSEHOLD / _ONS_LAND_2020_TOTAL
+_ONS_LAND_CORPORATE_SHARE = _ONS_LAND_2020_CORPORATE / _ONS_LAND_2020_TOTAL
 
 
 def _microplex_geography_code(
@@ -1168,6 +1300,8 @@ def _is_supported_arch_fact(
     mapping: UKArchConceptMapping,
     row: Mapping[str, Any],
 ) -> bool:
+    if mapping.name == "ons/land_value":
+        return False
     if mapping.name == "dwp/benefit_claimants":
         return _dwp_benefit_claimant_profile(row) is not None
     if mapping.name == "dwp/benefit_capped_households":
@@ -1185,6 +1319,18 @@ def _is_salary_sacrifice_relief_fact(row: Mapping[str, Any]) -> bool:
         "uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice",
         "uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
     }
+
+
+def _is_ons_total_land_value_fact(row: Mapping[str, Any]) -> bool:
+    if _arch_consumer_fact_concept(row) != "uk_wealth.land_value":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    geography = _mapping_value(row.get("geography"))
+    return (
+        layout.get("source_row_id") == "total_economy"
+        and layout.get("measure_id") == "land_value"
+        and geography.get("id") == "GBR"
+    )
 
 
 def _dwp_benefit_claimant_profile(
@@ -2047,6 +2193,10 @@ def _benefit_cap_monthly_reduction_midpoint(row: Mapping[str, Any]) -> float:
     if upper is None:
         upper = lower + 100
     return (lower + upper) / 2
+
+
+def _round_to_nearest(value: float, base: int) -> float:
+    return float(int(round(value / base) * base))
 
 
 def _numeric_value(value: object) -> float:

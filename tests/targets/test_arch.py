@@ -562,6 +562,46 @@ def _ons_private_rent_fact(*, value: float = 1_374) -> dict:
     return row
 
 
+def _ons_land_value_fact(*, source_row_id: str, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_wealth.land_value",
+        value=value,
+        geography_id="GBR",
+        source_concept="ons.national_balance_sheet_an211_land",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["entity"] = {"name": "institutional_sector", "role": "national_accounts_sector"}
+    row["observed_measure"]["unit"] = "gbp"
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["source"]["source_table"] = "ONS National Balance Sheet 2025 reference tables"
+    row["observed_measure"]["source_table"] = (
+        "ONS National Balance Sheet 2025 reference tables"
+    )
+    row["source"]["vintage"] = "national_balance_sheet_2025"
+    row["aggregation"] = {"method": "sum"}
+    row["layout"] = {
+        "source_row_id": source_row_id,
+        "measure_id": "land_value",
+        "record_set_id": f"ons_nbs.cy2024.{source_row_id}_land",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_wealth",
+        "constraints": [
+            {
+                "variable": "national_accounts.institutional_sector",
+                "operator": "==",
+                "value": source_row_id,
+            }
+        ],
+    }
+    row["lineage"]["source_record_id"] = (
+        f"ons_nbs.cy2024.{source_row_id}_land.{source_row_id}.land_value"
+    )
+    row["lineage"]["source_cell_keys"] = [f"cell-{source_row_id}"]
+    return row
+
+
 def _ons_population_projection_fact(
     *,
     source_row_id: str,
@@ -1682,6 +1722,83 @@ def test_arch_provider_maps_ons_private_rent_rate_to_pe_target(
         target.metadata["target_proxy"]
         == "ons_prhi_uk_private_rent_rate_applied_to_policyengine_uk_private_renter_base"
     )
+
+
+def test_arch_provider_maps_ons_land_value_profile_to_pe_targets(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_land_value_fact(
+                source_row_id="total_economy",
+                value=7_117_771_000_000,
+            ),
+            _ons_land_value_fact(
+                source_row_id="households",
+                value=4_559_831_000_000,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(
+            period=2025,
+            provider_filters={
+                "sources": ["ons"],
+                "concepts": ["uk_wealth.land_value"],
+            },
+        )
+    ).targets
+
+    household_share = 4_309_138_000_000 / (
+        4_309_138_000_000 + 1_757_818_000_000
+    )
+    corporate_share = 1_757_818_000_000 / (
+        4_309_138_000_000 + 1_757_818_000_000
+    )
+
+    assert [target.name for target in targets] == [
+        "ons/household_land_value",
+        "ons/corporate_land_value",
+        "ons/land_value",
+    ]
+    assert [target.value for target in targets] == [
+        pytest.approx(7_100_000_000_000 * household_share),
+        pytest.approx(7_100_000_000_000 * corporate_share),
+        7_100_000_000_000,
+    ]
+    assert all(target.entity is EntityType.HOUSEHOLD for target in targets)
+    assert all(target.aggregation is TargetAggregation.SUM for target in targets)
+    assert [target.measure for target in targets] == [
+        "household_land_value",
+        "corporate_land_value",
+        "land_value",
+    ]
+    assert all(target.source == "ons" for target in targets)
+    assert all(target.units == "gbp" for target in targets)
+    assert all(target.filters == () for target in targets)
+
+    household, corporate, total = targets
+    assert household.metadata["source_record_id"] == (
+        "ons_nbs.cy2024.total_economy_land.total_economy.land_value"
+    )
+    assert household.metadata["source_value"] == 7_117_771_000_000
+    assert household.metadata["target_total_land_value"] == 7_100_000_000_000
+    assert household.metadata["target_share_base_year"] == 2020
+    assert household.metadata["target_sector_share"] == pytest.approx(household_share)
+    assert (
+        household.metadata["target_split"]
+        == "policyengine_2020_household_corporate_land_shares"
+    )
+    assert (
+        household.metadata["target_projection"]
+        == "held_constant_from_2024_ons_total_land_value"
+    )
+    assert corporate.metadata["target_sector_share"] == pytest.approx(corporate_share)
+    assert total.metadata["variable"] == "land_value"
+    assert "target_split" not in total.metadata
 
 
 def test_arch_provider_maps_ons_and_nrs_demographic_counts(tmp_path: Path) -> None:
