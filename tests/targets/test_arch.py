@@ -131,6 +131,10 @@ def _private_school_pupil_fact(*, value: float) -> dict:
     row["observed_measure"]["unit"] = "persons"
     row["source"]["source_name"] = "isc"
     row["observed_measure"]["source_name"] = "isc"
+    row["layout"] = {
+        "source_row_id": "isc_member_school_pupils",
+        "measure_id": "pupil_count",
+    }
     row["universe_constraints"] = {
         "domain": "education",
         "constraints": [
@@ -1235,7 +1239,7 @@ def test_arch_provider_maps_salary_sacrifice_count_constraints(tmp_path: Path) -
     )
 
     targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
-        TargetQuery(period=2025)
+        TargetQuery(period=2025, provider_filters={"sources": ["hmrc"]})
     ).targets
 
     assert [target.name for target in targets] == [
@@ -1281,7 +1285,7 @@ def test_arch_provider_maps_salary_sacrifice_relief_tax_year(tmp_path: Path) -> 
     )
 
     targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
-        TargetQuery(period=2024)
+        TargetQuery(period=2024, provider_filters={"sources": ["hmrc"]})
     ).targets
 
     assert [target.name for target in targets] == [
@@ -1341,6 +1345,93 @@ def test_arch_provider_projects_salary_sacrifice_relief_targets(
     )
 
 
+def test_arch_provider_projects_obr_salary_sacrifice_user_targets(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _salary_sacrifice_count_fact(source_row_id="all_users", value=7_700_000),
+            _salary_sacrifice_count_fact(source_row_id="above_2000", value=3_300_000),
+            _salary_sacrifice_count_fact(
+                source_row_id="at_or_below_2000",
+                value=4_300_000,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026, provider_filters={"sources": ["obr"]})
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "obr/salary_sacrifice_users_total",
+        "obr/salary_sacrifice_users_above_cap",
+        "obr/salary_sacrifice_users_below_cap",
+    ]
+    assert [target.value for target in targets] == [
+        pytest.approx(7_700_000 * 1.024**2),
+        pytest.approx(3_300_000 * 1.024**2),
+        pytest.approx(4_300_000 * 1.024**2),
+    ]
+    assert all(target.source == "obr" for target in targets)
+    assert all(target.period == 2026 for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.metadata["source_period_value"] == 2025 for target in targets)
+    assert all(target.metadata["target_base_year"] == 2024 for target in targets)
+    assert all(target.metadata["target_growth_rate"] == 1.024 for target in targets)
+    assert all(
+        target.metadata["target_source_label"]
+        == "policyengine_uk_data_obr_static_target"
+        for target in targets
+    )
+
+
+def test_arch_provider_projects_obr_salary_sacrifice_ni_relief_targets(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
+                source_row_id="class_1_primary_employee",
+                value=1_200_000_000,
+            ),
+            _salary_sacrifice_relief_fact(
+                concept="uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
+                source_row_id="class_1_secondary_employer",
+                value=2_900_000_000,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026, provider_filters={"sources": ["obr"]})
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "obr/salary_sacrifice_employee_ni_relief",
+        "obr/salary_sacrifice_employer_ni_relief",
+    ]
+    assert [target.value for target in targets] == [
+        pytest.approx(1_200_000_000 * 1.03**2),
+        pytest.approx(2_900_000_000 * 1.03**2),
+    ]
+    assert [target.measure for target in targets] == ["ni_employee", "ni_employer"]
+    assert all(target.source == "obr" for target in targets)
+    assert all(target.metadata["source_period_value"] == "2023-24" for target in targets)
+    assert all(target.metadata["target_base_year"] == 2024 for target in targets)
+    assert all(target.metadata["target_growth_rate"] == 1.03 for target in targets)
+    assert all(
+        target.metadata["target_adjustment"]
+        == "policyengine_salary_sacrifice_ni_relief_growth_3_percent_from_2024_base"
+        for target in targets
+    )
+
+
 def test_arch_provider_maps_private_school_student_count(tmp_path: Path) -> None:
     facts_path = tmp_path / "consumer_facts.jsonl"
     _write_jsonl(
@@ -1366,6 +1457,34 @@ def test_arch_provider_maps_private_school_student_count(tmp_path: Path) -> None
     assert (
         target.metadata["source_concept"]
         == "isc.census_2024.isc_member_school_pupils"
+    )
+
+
+def test_arch_provider_projects_obr_private_school_student_count(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(facts_path, [_private_school_pupil_fact(value=556_551)])
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026, provider_filters={"sources": ["obr"]})
+    ).targets
+
+    assert [target.name for target in targets] == ["obr/private_school_students"]
+    target = targets[0]
+    assert target.value == 557_000
+    assert target.source == "obr"
+    assert target.period == 2026
+    assert target.entity is EntityType.PERSON
+    assert target.aggregation is TargetAggregation.COUNT
+    assert target.filters[0].feature == "attends_private_school"
+    assert target.metadata["source_value"] == 556_551
+    assert target.metadata["source_period_value"] == 2024
+    assert target.metadata["target_rounding_base"] == 1_000
+    assert target.metadata["target_projection"] == "held_constant_from_latest_isc_census"
+    assert (
+        target.metadata["target_adjustment"]
+        == "policyengine_static_private_school_count_rounded_to_1000"
     )
 
 
@@ -1579,6 +1698,40 @@ def test_arch_provider_maps_ons_savings_and_scottish_child_payment(
     assert scottish_child_payment.filters[0].value == "SCOTLAND"
     assert scottish_child_payment.metadata["geo_name"] == "Scotland"
     assert scottish_child_payment.metadata["period_type"] == "fiscal_year"
+
+
+def test_arch_provider_projects_ons_savings_interest_from_latest_actual(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_savings_interest_fact(value=95_576_000_000),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026)
+    ).targets
+
+    assert [target.name for target in targets] == ["ons/savings_interest_income"]
+    target = targets[0]
+    assert target.value == 95_576_000_000
+    assert target.period == 2026
+    assert target.source == "ons"
+    assert target.entity is EntityType.PERSON
+    assert target.measure == "savings_interest_income"
+    assert target.metadata["source_period_value"] == 2025
+    assert target.metadata["target_base_year"] == 2025
+    assert (
+        target.metadata["target_projection"]
+        == "held_constant_from_latest_ons_haxv_actual"
+    )
+    assert (
+        target.metadata["target_adjustment"]
+        == "policyengine_ons_savings_interest_held_constant_from_latest_actual"
+    )
 
 
 def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:

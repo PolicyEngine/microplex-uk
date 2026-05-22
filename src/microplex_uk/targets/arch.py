@@ -441,6 +441,9 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         specs.extend(self._benefit_cap_total_reduction_rollup_targets(rows))
         specs.extend(self._council_tax_net_rollup_targets(rows))
         specs.extend(self._salary_sacrifice_relief_projection_targets(rows))
+        specs.extend(self._ons_savings_interest_projection_targets(rows))
+        specs.extend(self._obr_private_school_projection_targets(rows))
+        specs.extend(self._obr_salary_sacrifice_static_targets(rows))
         specs.extend(self._ons_land_value_targets(rows))
 
         selected_specs: list[TargetSpec] = []
@@ -974,6 +977,201 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 )
         return targets
 
+    def _ons_savings_interest_projection_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_personal_income.savings_interest_income" not in self.concept_mappings:
+            return []
+
+        savings_rows = [row for row in rows if _is_ons_savings_interest_fact(row)]
+        if not savings_rows:
+            return []
+        actual_years = {_arch_consumer_fact_period(row) for row in savings_rows}
+        latest_row = max(savings_rows, key=_arch_consumer_fact_period)
+        latest_year = _arch_consumer_fact_period(latest_row)
+        base_target = self._fact_to_target_spec(latest_row)
+        if base_target is None:
+            return []
+
+        period = _mapping_value(latest_row.get("period"))
+        targets: list[TargetSpec] = []
+        for year in _ONS_SAVINGS_INTEREST_PROJECTION_YEARS:
+            if year <= latest_year or year in actual_years:
+                continue
+            metadata = {
+                **base_target.metadata,
+                "source_value": _numeric_value(latest_row.get("value")),
+                "source_period_value": period.get("value"),
+                "target_base_year": latest_year,
+                "target_projection": "held_constant_from_latest_ons_haxv_actual",
+                "target_adjustment": "policyengine_ons_savings_interest_held_constant_from_latest_actual",
+            }
+            targets.append(
+                replace(
+                    base_target,
+                    period=year,
+                    metadata=metadata,
+                )
+            )
+        return targets
+
+    def _obr_private_school_projection_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "isc.independent_school_pupil_count" not in self.concept_mappings:
+            return []
+
+        private_school_rows = [
+            row for row in rows if _is_isc_private_school_pupil_count_fact(row)
+        ]
+        if not private_school_rows:
+            return []
+        latest_row = max(private_school_rows, key=_arch_consumer_fact_period)
+        latest_year = _arch_consumer_fact_period(latest_row)
+        source_period = _mapping_value(latest_row.get("period"))
+        base_target = self._fact_to_target_spec(latest_row)
+        if base_target is None:
+            return []
+
+        targets: list[TargetSpec] = []
+        for year in _OBR_PRIVATE_SCHOOL_TARGET_YEARS:
+            if year <= latest_year:
+                continue
+            source_value = _numeric_value(latest_row.get("value"))
+            target_value = _round_to_nearest(source_value, 1_000)
+            metadata = {
+                **base_target.metadata,
+                "source_value": source_value,
+                "source_period_value": source_period.get("value"),
+                "target_base_year": latest_year,
+                "target_rounding_base": 1_000,
+                "target_projection": "held_constant_from_latest_isc_census",
+                "target_adjustment": "policyengine_static_private_school_count_rounded_to_1000",
+                "target_source_label": "policyengine_uk_data_obr_static_target",
+            }
+            targets.append(
+                replace(
+                    base_target,
+                    value=target_value,
+                    period=year,
+                    source="obr",
+                    metadata=metadata,
+                )
+            )
+        return targets
+
+    def _obr_salary_sacrifice_static_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        targets: list[TargetSpec] = []
+        targets.extend(self._obr_salary_sacrifice_user_targets(rows))
+        targets.extend(self._obr_salary_sacrifice_ni_relief_targets(rows))
+        return targets
+
+    def _obr_salary_sacrifice_user_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_pensions.pension_salary_sacrifice_employee_count" not in self.concept_mappings:
+            return []
+
+        targets: list[TargetSpec] = []
+        for row in rows:
+            if not _is_salary_sacrifice_user_count_fact(row):
+                continue
+            layout = _mapping_value(row.get("layout"))
+            source_row_id = str(layout.get("source_row_id") or "")
+            suffix = _SALARY_SACRIFICE_USER_SUFFIXES.get(source_row_id)
+            if suffix is None:
+                continue
+            base_target = self._fact_to_target_spec(row)
+            if base_target is None:
+                continue
+            source_period = _mapping_value(row.get("period"))
+            source_value = _numeric_value(row.get("value"))
+            for year in _OBR_SALARY_SACRIFICE_TARGET_YEARS:
+                factor = _OBR_SALARY_SACRIFICE_HEADCOUNT_GROWTH ** (
+                    year - _OBR_SALARY_SACRIFICE_BASE_YEAR
+                )
+                metadata = {
+                    **base_target.metadata,
+                    "source_value": source_value,
+                    "source_period_value": source_period.get("value"),
+                    "target_base_year": _OBR_SALARY_SACRIFICE_BASE_YEAR,
+                    "target_growth_rate": _OBR_SALARY_SACRIFICE_HEADCOUNT_GROWTH,
+                    "target_adjustment": "policyengine_salary_sacrifice_headcount_growth_2_4_percent_from_2024_base",
+                    "target_source_label": "policyengine_uk_data_obr_static_target",
+                }
+                targets.append(
+                    replace(
+                        base_target,
+                        name=f"obr/salary_sacrifice_users_{suffix}",
+                        value=source_value * factor,
+                        period=year,
+                        source="obr",
+                        metadata=metadata,
+                    )
+                )
+        return targets
+
+    def _obr_salary_sacrifice_ni_relief_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_pension_tax_relief.nics_relief_from_salary_sacrifice" not in self.concept_mappings:
+            return []
+
+        targets: list[TargetSpec] = []
+        for row in rows:
+            if (
+                _arch_consumer_fact_concept(row)
+                != "uk_pension_tax_relief.nics_relief_from_salary_sacrifice"
+            ):
+                continue
+            target_variable = _target_variable_for_arch_fact(
+                self.concept_mappings[
+                    "uk_pension_tax_relief.nics_relief_from_salary_sacrifice"
+                ],
+                row,
+            )
+            if target_variable not in {"ni_employee", "ni_employer"}:
+                continue
+            base_target = self._fact_to_target_spec(row)
+            if base_target is None or base_target.period != _HMRC_RELIEF_BASE_YEAR:
+                continue
+            source_period = _mapping_value(row.get("period"))
+            source_value = _numeric_value(row.get("value"))
+            target_name = (
+                "obr/salary_sacrifice_employee_ni_relief"
+                if target_variable == "ni_employee"
+                else "obr/salary_sacrifice_employer_ni_relief"
+            )
+            for year in _OBR_SALARY_SACRIFICE_TARGET_YEARS:
+                factor = _HMRC_RELIEF_GROWTH ** (year - _HMRC_RELIEF_BASE_YEAR)
+                metadata = {
+                    **base_target.metadata,
+                    "source_value": source_value,
+                    "source_period_value": source_period.get("value"),
+                    "target_base_year": _HMRC_RELIEF_BASE_YEAR,
+                    "target_growth_rate": _HMRC_RELIEF_GROWTH,
+                    "target_adjustment": "policyengine_salary_sacrifice_ni_relief_growth_3_percent_from_2024_base",
+                    "target_source_label": "policyengine_uk_data_obr_static_target",
+                }
+                targets.append(
+                    replace(
+                        base_target,
+                        name=target_name,
+                        value=base_target.value * factor,
+                        period=year,
+                        source="obr",
+                        metadata=metadata,
+                    )
+                )
+        return targets
+
     def _ons_land_value_targets(
         self,
         rows: Iterable[Mapping[str, Any]],
@@ -1336,6 +1534,16 @@ _PRHI_PRIVATE_RENT_HOUSEHOLD_BASE = 5_400_000
 _HMRC_RELIEF_BASE_YEAR = 2024
 _HMRC_RELIEF_GROWTH = 1.03
 _HMRC_RELIEF_PROJECTION_YEARS = range(2025, 2032)
+_ONS_SAVINGS_INTEREST_PROJECTION_YEARS = range(2026, 2030)
+_OBR_PRIVATE_SCHOOL_TARGET_YEARS = range(2025, 2032)
+_OBR_SALARY_SACRIFICE_BASE_YEAR = 2024
+_OBR_SALARY_SACRIFICE_HEADCOUNT_GROWTH = 1.024
+_OBR_SALARY_SACRIFICE_TARGET_YEARS = range(2024, 2032)
+_SALARY_SACRIFICE_USER_SUFFIXES = {
+    "all_users": "total",
+    "above_2000": "above_cap",
+    "at_or_below_2000": "below_cap",
+}
 _ONS_LAND_BASE_YEAR = 2024
 _ONS_LAND_TARGET_YEARS = range(2024, 2027)
 _ONS_LAND_TOTAL_ROUNDING_BASE = 100_000_000_000
@@ -1592,6 +1800,29 @@ def _is_salary_sacrifice_relief_fact(row: Mapping[str, Any]) -> bool:
         "uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice",
         "uk_pension_tax_relief.nics_relief_from_salary_sacrifice",
     }
+
+
+def _is_salary_sacrifice_user_count_fact(row: Mapping[str, Any]) -> bool:
+    if _arch_consumer_fact_concept(row) != "uk_pensions.pension_salary_sacrifice_employee_count":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    return str(layout.get("source_row_id") or "") in _SALARY_SACRIFICE_USER_SUFFIXES
+
+
+def _is_isc_private_school_pupil_count_fact(row: Mapping[str, Any]) -> bool:
+    if _arch_consumer_fact_concept(row) != "isc.independent_school_pupil_count":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    return str(layout.get("measure_id") or "") in {"pupil_count", "pupils"}
+
+
+def _is_ons_savings_interest_fact(row: Mapping[str, Any]) -> bool:
+    if _arch_consumer_fact_concept(row) != "uk_personal_income.savings_interest_income":
+        return False
+    if _arch_fact_source_name(row) != "ons":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    return layout.get("source_row_id") == "haxv" and layout.get("measure_id") == "amount"
 
 
 def _is_ons_total_land_value_fact(row: Mapping[str, Any]) -> bool:
