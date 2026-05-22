@@ -39,7 +39,10 @@ from microplex_uk.policyengine import (
     run_policyengine_uk_direct_loss,
     run_policyengine_uk_loss,
 )
-from microplex_uk.targets import PolicyEngineUKTargetProvider
+from microplex_uk.targets import (
+    ArchConsumerFactJSONLUKTargetProvider,
+    PolicyEngineUKTargetProvider,
+)
 
 __all__ = [
     "UKFRSSourceProvider",
@@ -62,6 +65,7 @@ __all__ = [
     "build_and_benchmark_fused_uk_candidate",
     "default_uk_candidate_donor_block_specs",
     "PolicyEngineUKTargetProvider",
+    "ArchConsumerFactJSONLUKTargetProvider",
     "PolicyEngineUKTargetMetric",
     "PolicyEngineUKBenchmarkResult",
     "PolicyEngineUKDirectBenchmarkResult",

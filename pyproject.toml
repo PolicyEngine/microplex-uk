@@ -11,7 +11,7 @@ license = "MIT"
 authors = [
     { name = "Cosilico", email = "hello@cosilico.ai" }
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "microplex",
     "h5py>=3.0",
@@ -41,7 +41,7 @@ addopts = "-v --tb=short"
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
