@@ -40,6 +40,15 @@ class _DWPBenefitClaimantProfile:
     entity: EntityType
 
 
+@dataclass(frozen=True)
+class _DWPTwoChildLimitProfile:
+    """PolicyEngine target profile for one DWP two-child-limit source row."""
+
+    name: str
+    variable: str
+    entity: EntityType
+
+
 UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
     "uk_public_sector.income_tax_receipts_accrued": UKArchConceptMapping(
         "obr/income_tax",
@@ -224,6 +233,23 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "dwp/uc_payment_dist",
         "universal_credit",
         aggregation=TargetAggregation.COUNT,
+    ),
+    "uk_universal_credit.two_child_limit_households": UKArchConceptMapping(
+        "dwp/uc/two_child_limit",
+        "uc_is_child_limit_affected",
+        aggregation=TargetAggregation.COUNT,
+    ),
+    "uk_universal_credit.two_child_limit_children_within_households": UKArchConceptMapping(
+        "dwp/uc/two_child_limit",
+        "is_child",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_universal_credit.two_child_limit_affected_children": UKArchConceptMapping(
+        "dwp/uc/two_child_limit",
+        "uc_is_child_limit_affected",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
     ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
@@ -894,6 +920,105 @@ _DWP_BENEFIT_CLAIMANT_PROFILES = {
     ),
 }
 
+_DWP_TWO_CHILD_LIMIT_CHILD_COUNT_SUFFIXES = {
+    "3": "3",
+    "4": "4",
+    "5": "5",
+    "6_plus": "6",
+}
+
+_DWP_TWO_CHILD_LIMIT_PROFILES: Mapping[
+    tuple[str, str],
+    _DWPTwoChildLimitProfile,
+] = {
+    (
+        "dwp.universal_credit_households_affected_by_two_child_limit_policy",
+        "households",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/households_affected",
+        "uc_is_child_limit_affected",
+        EntityType.HOUSEHOLD,
+    ),
+    (
+        "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy",
+        "children_within_households",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/children_in_affected_households",
+        "is_child",
+        EntityType.PERSON,
+    ),
+    (
+        "dwp.children_affected_by_two_child_limit_policy",
+        "affected_children",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/children_affected",
+        "uc_is_child_limit_affected",
+        EntityType.PERSON,
+    ),
+    **{
+        (
+            "dwp.universal_credit_households_affected_by_two_child_limit_policy_by_children_in_household",
+            f"households_{source_suffix}_children",
+        ): _DWPTwoChildLimitProfile(
+            f"dwp/uc/two_child_limit/{target_suffix}_children_households",
+            "uc_is_child_limit_affected",
+            EntityType.HOUSEHOLD,
+        )
+        for source_suffix, target_suffix in _DWP_TWO_CHILD_LIMIT_CHILD_COUNT_SUFFIXES.items()
+    },
+    **{
+        (
+            "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy_by_children_in_household",
+            f"children_within_households_{source_suffix}_children",
+        ): _DWPTwoChildLimitProfile(
+            f"dwp/uc/two_child_limit/{target_suffix}_children_households_total_children",
+            "is_child",
+            EntityType.PERSON,
+        )
+        for source_suffix, target_suffix in _DWP_TWO_CHILD_LIMIT_CHILD_COUNT_SUFFIXES.items()
+    },
+    (
+        "dwp.universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement",
+        "claimant_pip",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/adult_pip_households",
+        "pip",
+        EntityType.HOUSEHOLD,
+    ),
+    (
+        "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement",
+        "claimant_pip",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/adult_pip_children",
+        "is_child",
+        EntityType.PERSON,
+    ),
+    (
+        "dwp.universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement",
+        "disabled_child_element",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/disabled_child_element_households",
+        "uc_individual_disabled_child_element",
+        EntityType.HOUSEHOLD,
+    ),
+    (
+        "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement",
+        "disabled_child_element",
+    ): _DWPTwoChildLimitProfile(
+        "dwp/uc/two_child_limit/disabled_child_element_children",
+        "is_child",
+        EntityType.PERSON,
+    ),
+}
+
+_DWP_TWO_CHILD_LIMIT_CONCEPTS = frozenset(
+    {
+        "uk_universal_credit.two_child_limit_households",
+        "uk_universal_credit.two_child_limit_children_within_households",
+        "uk_universal_credit.two_child_limit_affected_children",
+    }
+)
+
 
 def _is_supported_arch_fact(
     mapping: UKArchConceptMapping,
@@ -906,6 +1031,8 @@ def _is_supported_arch_fact(
         return str(layout.get("measure_id")) == "total" or (
             _is_benefit_cap_total_reduction_rollup_component(row)
         )
+    if mapping.name == "dwp/uc/two_child_limit":
+        return _dwp_two_child_limit_profile(row) is not None
     return True
 
 
@@ -919,6 +1046,18 @@ def _dwp_benefit_claimant_profile(
         str(layout.get("source_row_id")),
     )
     return _DWP_BENEFIT_CLAIMANT_PROFILES.get(key)
+
+
+def _dwp_two_child_limit_profile(
+    row: Mapping[str, Any],
+) -> _DWPTwoChildLimitProfile | None:
+    concept_alignment = _mapping_value(row.get("concept_alignment"))
+    layout = _mapping_value(row.get("layout"))
+    key = (
+        str(concept_alignment.get("source_concept")),
+        str(layout.get("measure_id")),
+    )
+    return _DWP_TWO_CHILD_LIMIT_PROFILES.get(key)
 
 
 def _constraint_filters(
@@ -1062,6 +1201,54 @@ def _constraint_filters(
                         value=family_type,
                     )
                 )
+        elif (
+            variable == "uk_universal_credit.two_child_limit_status"
+            and operator == "=="
+            and value == "not_receiving_child_element"
+            and concept in _DWP_TWO_CHILD_LIMIT_CONCEPTS
+        ):
+            filters.extend(
+                (
+                    TargetFilter(
+                        feature="universal_credit",
+                        operator=">",
+                        value=0,
+                    ),
+                    TargetFilter(
+                        feature="uc_is_child_limit_affected",
+                        operator=">",
+                        value=0,
+                    ),
+                )
+            )
+        elif (
+            variable == "uk_household.dependent_child_count_category"
+            and operator == "=="
+            and concept in _DWP_TWO_CHILD_LIMIT_CONCEPTS
+        ):
+            if value == "6_plus":
+                filters.append(
+                    TargetFilter(feature="num_children", operator=">=", value=6)
+                )
+            elif isinstance(value, int):
+                filters.append(
+                    TargetFilter(feature="num_children", operator="==", value=value)
+                )
+        elif (
+            variable == "uk_universal_credit.health_disability_entitlement"
+            and operator == "=="
+            and concept in _DWP_TWO_CHILD_LIMIT_CONCEPTS
+        ):
+            if value == "claimant_pip":
+                filters.append(TargetFilter(feature="pip", operator=">", value=0))
+            elif value == "disabled_child_element":
+                filters.append(
+                    TargetFilter(
+                        feature="uc_individual_disabled_child_element",
+                        operator=">",
+                        value=0,
+                    )
+                )
     if concept in {
         "uk_student_support.maintenance_loan_recipients",
         "uk_student_support.targeted_support_recipients",
@@ -1084,6 +1271,8 @@ def _constraint_filters(
         layout = _mapping_value(row.get("layout"))
         if str(layout.get("measure_id")) == "total":
             filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
+    if concept in _DWP_TWO_CHILD_LIMIT_CONCEPTS and target_variable == "is_child":
+        filters.append(TargetFilter(feature="is_child", operator="==", value=True))
     age_filters.sort(key=_age_filter_sort_key)
     income_band_filters.sort(key=_income_band_filter_sort_key)
     uc_payment_filters.sort(key=_uc_payment_filter_sort_key)
@@ -1161,6 +1350,10 @@ def _target_variable_for_arch_fact(
         profile = _dwp_benefit_claimant_profile(row)
         if profile is not None:
             return profile.variable
+    if mapping.name == "dwp/uc/two_child_limit":
+        profile = _dwp_two_child_limit_profile(row)
+        if profile is not None:
+            return profile.variable
     if mapping.name in {
         "slc/targeted_support_recipients",
         "slc/targeted_support_spend",
@@ -1185,6 +1378,10 @@ def _target_entity_for_arch_fact(
 ) -> EntityType:
     if mapping.name == "dwp/benefit_claimants":
         profile = _dwp_benefit_claimant_profile(row)
+        if profile is not None:
+            return profile.entity
+    if mapping.name == "dwp/uc/two_child_limit":
+        profile = _dwp_two_child_limit_profile(row)
         if profile is not None:
             return profile.entity
     return mapping.entity
@@ -1256,6 +1453,9 @@ def _target_name_for_arch_fact(
             return profile.name if profile is not None else base_name
         if base_name == "dwp/uc_payment_dist":
             return _uc_payment_distribution_target_name(base_name, row)
+        if base_name == "dwp/uc/two_child_limit":
+            profile = _dwp_two_child_limit_profile(row)
+            return profile.name if profile is not None else base_name
         return base_name
     country_suffixes = {
         "ENG": "england",

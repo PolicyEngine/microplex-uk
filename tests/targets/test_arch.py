@@ -718,6 +718,52 @@ def _dwp_uc_payment_distribution_fact(
     return row
 
 
+def _dwp_two_child_limit_fact(
+    *,
+    concept: str,
+    source_concept: str,
+    measure_id: str,
+    value: float,
+    constraints: list[dict] | None = None,
+) -> dict:
+    row = _consumer_fact(
+        concept=concept,
+        value=value,
+        source_concept=source_concept,
+    )
+    row["period"] = {"type": "calendar_year", "value": 2026}
+    row["entity"] = {
+        "name": "household" if concept.endswith("_households") else "person",
+        "role": (
+            "universal_credit_household"
+            if concept.endswith("_households")
+            else "child_in_universal_credit_household"
+        ),
+    }
+    row["aggregation"] = {"method": "count"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "dwp"
+    row["observed_measure"]["source_name"] = "dwp"
+    row["layout"] = {
+        "source_row_id": "not_receiving_child_element",
+        "measure_id": measure_id,
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_universal_credit_two_child_limit",
+        "constraints": [
+            {
+                "variable": "uk_universal_credit.two_child_limit_status",
+                "operator": "==",
+                "value": "not_receiving_child_element",
+            },
+            *(constraints or []),
+        ],
+    }
+    row["lineage"]["source_record_id"] = f"dwp.two_child_limit.{measure_id}"
+    row["lineage"]["source_cell_keys"] = [f"cell-{measure_id}"]
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -1569,6 +1615,161 @@ def test_arch_provider_maps_uc_payment_distribution(tmp_path: Path) -> None:
     assert top_band.metadata["source_record_id"] == (
         "dwp.uc_payment_dist.2500_01_or_over.couple_with_children"
     )
+
+
+def test_arch_provider_maps_two_child_limit_targets(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    child_count_constraint = {
+        "variable": "uk_household.dependent_child_count_category",
+        "operator": "==",
+        "value": "6_plus",
+    }
+    adult_pip_constraint = {
+        "variable": "uk_universal_credit.health_disability_entitlement",
+        "operator": "==",
+        "value": "claimant_pip",
+    }
+    disabled_child_constraint = {
+        "variable": "uk_universal_credit.health_disability_entitlement",
+        "operator": "==",
+        "value": "disabled_child_element",
+    }
+    _write_jsonl(
+        facts_path,
+        [
+            _dwp_two_child_limit_fact(
+                concept="uk_universal_credit.two_child_limit_households",
+                source_concept=(
+                    "dwp.universal_credit_households_affected_by_two_child_limit_policy"
+                ),
+                measure_id="households",
+                value=453_600,
+            ),
+            _dwp_two_child_limit_fact(
+                concept=(
+                    "uk_universal_credit.two_child_limit_children_within_households"
+                ),
+                source_concept=(
+                    "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy"
+                ),
+                measure_id="children_within_households",
+                value=1_613_980,
+            ),
+            _dwp_two_child_limit_fact(
+                concept="uk_universal_credit.two_child_limit_affected_children",
+                source_concept="dwp.children_affected_by_two_child_limit_policy",
+                measure_id="affected_children",
+                value=580_400,
+            ),
+            _dwp_two_child_limit_fact(
+                concept=(
+                    "uk_universal_credit.two_child_limit_children_within_households"
+                ),
+                source_concept=(
+                    "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy_by_children_in_household"
+                ),
+                measure_id="children_within_households_6_plus_children",
+                value=118_670,
+                constraints=[child_count_constraint],
+            ),
+            _dwp_two_child_limit_fact(
+                concept="uk_universal_credit.two_child_limit_affected_children",
+                source_concept=(
+                    "dwp.children_affected_by_two_child_limit_policy_by_children_in_household"
+                ),
+                measure_id="affected_children_6_plus_children",
+                value=46_070,
+                constraints=[child_count_constraint],
+            ),
+            _dwp_two_child_limit_fact(
+                concept="uk_universal_credit.two_child_limit_households",
+                source_concept=(
+                    "dwp.universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement"
+                ),
+                measure_id="claimant_pip",
+                value=62_260,
+                constraints=[adult_pip_constraint],
+            ),
+            _dwp_two_child_limit_fact(
+                concept=(
+                    "uk_universal_credit.two_child_limit_children_within_households"
+                ),
+                source_concept=(
+                    "dwp.children_within_universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement"
+                ),
+                measure_id="claimant_pip",
+                value=225_320,
+                constraints=[adult_pip_constraint],
+            ),
+            _dwp_two_child_limit_fact(
+                concept="uk_universal_credit.two_child_limit_households",
+                source_concept=(
+                    "dwp.universal_credit_households_affected_by_two_child_limit_policy_by_health_disability_entitlement"
+                ),
+                measure_id="disabled_child_element",
+                value=124_560,
+                constraints=[disabled_child_constraint],
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "dwp/uc/two_child_limit/households_affected",
+        "dwp/uc/two_child_limit/children_in_affected_households",
+        "dwp/uc/two_child_limit/children_affected",
+        "dwp/uc/two_child_limit/6_children_households_total_children",
+        "dwp/uc/two_child_limit/adult_pip_households",
+        "dwp/uc/two_child_limit/adult_pip_children",
+        "dwp/uc/two_child_limit/disabled_child_element_households",
+    ]
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+
+    households, children_in_households, children_affected = targets[:3]
+    assert households.entity is EntityType.HOUSEHOLD
+    assert households.metadata["variable"] == "uc_is_child_limit_affected"
+    assert [(f.feature, f.operator, f.value) for f in households.filters] == [
+        ("universal_credit", FilterOperator.GT, 0),
+        ("uc_is_child_limit_affected", FilterOperator.GT, 0),
+    ]
+    assert children_in_households.entity is EntityType.PERSON
+    assert children_in_households.metadata["variable"] == "is_child"
+    assert [(f.feature, f.operator, f.value) for f in children_in_households.filters] == [
+        ("universal_credit", FilterOperator.GT, 0),
+        ("uc_is_child_limit_affected", FilterOperator.GT, 0),
+        ("is_child", FilterOperator.EQ, True),
+    ]
+    assert children_affected.entity is EntityType.PERSON
+    assert children_affected.metadata["variable"] == "uc_is_child_limit_affected"
+
+    child_count_target = targets[3]
+    assert [(f.feature, f.operator, f.value) for f in child_count_target.filters] == [
+        ("universal_credit", FilterOperator.GT, 0),
+        ("uc_is_child_limit_affected", FilterOperator.GT, 0),
+        ("num_children", FilterOperator.GTE, 6),
+        ("is_child", FilterOperator.EQ, True),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in targets[4].filters] == [
+        ("universal_credit", FilterOperator.GT, 0),
+        ("uc_is_child_limit_affected", FilterOperator.GT, 0),
+        ("pip", FilterOperator.GT, 0),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in targets[5].filters] == [
+        ("universal_credit", FilterOperator.GT, 0),
+        ("uc_is_child_limit_affected", FilterOperator.GT, 0),
+        ("pip", FilterOperator.GT, 0),
+        ("is_child", FilterOperator.EQ, True),
+    ]
+    assert targets[6].metadata["variable"] == "uc_individual_disabled_child_element"
+    assert [(f.feature, f.operator, f.value) for f in targets[6].filters] == [
+        ("universal_credit", FilterOperator.GT, 0),
+        ("uc_is_child_limit_affected", FilterOperator.GT, 0),
+        ("uc_individual_disabled_child_element", FilterOperator.GT, 0),
+    ]
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:
