@@ -361,6 +361,54 @@ def _council_tax_band_fact(
     return row
 
 
+def _hmrc_spi_income_band_fact(
+    *,
+    concept: str,
+    measure_id: str,
+    value: float,
+    lower: int = 12_570,
+    upper: int | None = 15_000,
+) -> dict:
+    row = _consumer_fact(
+        concept=concept,
+        value=value,
+        source_concept=f"hmrc_spi.{measure_id}",
+    )
+    row["period"] = {"type": "tax_year", "value": "2022-23"}
+    row["entity"] = {"name": "person", "role": "taxpayer"}
+    row["source"]["source_name"] = "hmrc_spi"
+    row["observed_measure"]["source_name"] = "hmrc_spi"
+    row["observed_measure"]["unit"] = (
+        "count" if measure_id.endswith("_count") else "gbp"
+    )
+    row["aggregation"] = {
+        "method": "count" if measure_id.endswith("_count") else "sum"
+    }
+    row["layout"] = {
+        "source_row_id": "income_band",
+        "measure_id": measure_id,
+    }
+    constraints = [
+        {
+            "variable": "total_income",
+            "operator": "<",
+            "value": upper,
+        },
+        {
+            "variable": "total_income",
+            "operator": ">=",
+            "value": lower,
+        },
+    ]
+    if upper is None:
+        constraints = constraints[1:]
+    row["universe_constraints"] = {
+        "domain": "uk_taxpayers_with_income_tax_liability",
+        "constraints": constraints,
+    }
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -796,6 +844,73 @@ def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:
     assert scotland_total.filters[0].feature == "region"
     assert scotland_total.filters[0].operator is FilterOperator.EQ
     assert scotland_total.filters[0].value == "SCOTLAND"
+
+
+def test_arch_provider_maps_hmrc_spi_income_band_targets(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _hmrc_spi_income_band_fact(
+                concept="uk_personal_income.employment_income",
+                measure_id="employment_income_amount",
+                value=17_900_000_000,
+            ),
+            _hmrc_spi_income_band_fact(
+                concept="uk_personal_income.self_employment_income_recipients",
+                measure_id="self_employment_income_count",
+                value=412_000,
+            ),
+            _hmrc_spi_income_band_fact(
+                concept="uk_personal_income.property_income",
+                measure_id="property_income_amount",
+                value=8_000_000_000,
+                lower=1_000_000,
+                upper=None,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2023)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "hmrc/employment_income_income_band_12_570_to_15_000",
+        "hmrc/self_employment_income_count_income_band_12_570_to_15_000",
+        "hmrc/property_income_income_band_1_000_000_to_inf",
+    ]
+
+    employment, self_employment_count, property_income = targets
+    assert employment.entity is EntityType.PERSON
+    assert employment.aggregation is TargetAggregation.SUM
+    assert employment.measure == "employment_income"
+    assert employment.source == "hmrc_spi"
+    assert [(f.feature, f.operator, f.value) for f in employment.filters] == [
+        ("total_income", FilterOperator.GTE, 12_570),
+        ("total_income", FilterOperator.LT, 15_000),
+    ]
+
+    assert self_employment_count.entity is EntityType.PERSON
+    assert self_employment_count.aggregation is TargetAggregation.COUNT
+    assert self_employment_count.measure is None
+    assert [(f.feature, f.operator, f.value) for f in self_employment_count.filters] == [
+        ("total_income", FilterOperator.GTE, 12_570),
+        ("total_income", FilterOperator.LT, 15_000),
+        ("self_employment_income", FilterOperator.GT, 0),
+    ]
+
+    assert property_income.value == pytest.approx(15_200_000_000)
+    assert property_income.measure == "property_income"
+    assert len(property_income.filters) == 1
+    assert property_income.filters[0].feature == "total_income"
+    assert property_income.filters[0].operator is FilterOperator.GTE
+    assert property_income.filters[0].value == 1_000_000
+    assert property_income.metadata["source_value"] == 8_000_000_000
+    assert (
+        property_income.metadata["target_adjustment"]
+        == "policyengine_property_income_scale_1_9"
+    )
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:

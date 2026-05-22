@@ -170,6 +170,72 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "council_tax_band",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "self_employment_income",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.self_employment_income": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "self_employment_income",
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.employment_income_recipients": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "employment_income",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.employment_income": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "employment_income",
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.state_pension_recipients": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "state_pension",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.state_pension": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "state_pension",
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.private_pension_income_recipients": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "private_pension_income",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.private_pension_income": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "private_pension_income",
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.property_income_recipients": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "property_income",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.property_income": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "property_income",
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.dividend_income_recipients": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "dividend_income",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_personal_income.dividend_income": UKArchConceptMapping(
+        "hmrc/spi_income_band",
+        "dividend_income",
+        entity=EntityType.PERSON,
+    ),
     "uk_student_loans.borrowers_liable_to_repay": UKArchConceptMapping(
         "slc/borrowers_liable",
         "student_loan_plan",
@@ -300,11 +366,18 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             or "arch"
         )
         period = _target_period_for_arch_fact(mapping.name, row)
+        target_value = _target_value_for_arch_fact(mapping, row, target_variable)
+        value_metadata = _target_value_metadata(mapping, row, target_variable)
 
         return TargetSpec(
-            name=_target_name_for_arch_fact(mapping.name, geography_id, row),
+            name=_target_name_for_arch_fact(
+                mapping.name,
+                geography_id,
+                row,
+                target_variable,
+            ),
             entity=mapping.entity,
-            value=_numeric_value(row.get("value")),
+            value=target_value,
             period=period,
             measure=(
                 None
@@ -333,6 +406,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 "forecast_vintage": source.get("vintage"),
                 "period_type": _mapping_value(row.get("period")).get("type"),
                 "schema_version": row.get("schema_version"),
+                **value_metadata,
             },
         )
 
@@ -625,6 +699,7 @@ def _constraint_filters(
     concept = _arch_consumer_fact_concept(row)
     universe_constraints = _mapping_value(row.get("universe_constraints"))
     filters: list[TargetFilter] = []
+    income_band_filters: list[TargetFilter] = []
     amount_filters: list[TargetFilter] = []
     for constraint in universe_constraints.get("constraints") or ():
         if not isinstance(constraint, Mapping):
@@ -688,12 +763,41 @@ def _constraint_filters(
                     value=value,
                 )
             )
+        elif variable == "total_income":
+            income_band_filters.append(
+                TargetFilter(
+                    feature="total_income",
+                    operator=str(operator),
+                    value=value,
+                )
+            )
     if concept in {
         "uk_student_support.maintenance_loan_recipients",
         "uk_student_support.targeted_support_recipients",
     }:
         filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
-    return (*filters, *amount_filters)
+    if concept in _SPI_RECIPIENT_CONCEPTS:
+        filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
+    income_band_filters.sort(key=_income_band_filter_sort_key)
+    return (*income_band_filters, *filters, *amount_filters)
+
+
+_SPI_RECIPIENT_CONCEPTS = frozenset(
+    {
+        "uk_personal_income.self_employment_income_recipients",
+        "uk_personal_income.employment_income_recipients",
+        "uk_personal_income.state_pension_recipients",
+        "uk_personal_income.private_pension_income_recipients",
+        "uk_personal_income.property_income_recipients",
+        "uk_personal_income.dividend_income_recipients",
+    }
+)
+
+
+def _income_band_filter_sort_key(target_filter: TargetFilter) -> tuple[int, str]:
+    lower_bound_operators = {">", ">="}
+    sort_group = 0 if str(target_filter.operator.value) in lower_bound_operators else 1
+    return (sort_group, str(target_filter.operator.value))
 
 
 def _target_variable_for_arch_fact(
@@ -722,6 +826,7 @@ def _target_name_for_arch_fact(
     base_name: str,
     geography_id: object,
     row: Mapping[str, Any],
+    target_variable: str,
 ) -> str:
     if base_name != "obr/council_tax":
         if base_name == "hmrc/salary_sacrifice_users":
@@ -770,6 +875,8 @@ def _target_name_for_arch_fact(
             return _slc_repayment_target_name(base_name, geography_id, row)
         if base_name == "voa/council_tax":
             return _council_tax_target_name(base_name, geography_id, row)
+        if base_name == "hmrc/spi_income_band":
+            return _spi_income_band_target_name(base_name, row, target_variable)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -780,6 +887,38 @@ def _target_name_for_arch_fact(
     return f"{base_name}_{suffix}" if suffix else base_name
 
 
+def _target_value_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    row: Mapping[str, Any],
+    target_variable: str,
+) -> float:
+    value = _numeric_value(row.get("value"))
+    if (
+        mapping.name == "hmrc/spi_income_band"
+        and mapping.aggregation is TargetAggregation.SUM
+        and target_variable == "property_income"
+    ):
+        return value * 1.9
+    return value
+
+
+def _target_value_metadata(
+    mapping: UKArchConceptMapping,
+    row: Mapping[str, Any],
+    target_variable: str,
+) -> dict[str, object]:
+    if (
+        mapping.name == "hmrc/spi_income_band"
+        and mapping.aggregation is TargetAggregation.SUM
+        and target_variable == "property_income"
+    ):
+        return {
+            "source_value": _numeric_value(row.get("value")),
+            "target_adjustment": "policyengine_property_income_scale_1_9",
+        }
+    return {}
+
+
 def _target_period_for_arch_fact(base_name: str, row: Mapping[str, Any]) -> int:
     if base_name == "sss/scottish_child_payment":
         period = _mapping_value(row.get("period"))
@@ -787,6 +926,45 @@ def _target_period_for_arch_fact(base_name: str, row: Mapping[str, Any]) -> int:
         if period.get("type") == "fiscal_year" and isinstance(value, str):
             return int(value.split("-", maxsplit=1)[0])
     return _arch_consumer_fact_period(row)
+
+
+def _spi_income_band_target_name(
+    base_name: str,
+    row: Mapping[str, Any],
+    target_variable: str,
+) -> str:
+    bounds = _income_band_bounds(row)
+    if bounds is None:
+        return base_name
+    lower, upper = bounds
+    lower_label = f"{lower:_}"
+    upper_label = "inf" if upper is None else f"{upper:_}"
+    band_label = f"{lower_label}_to_{upper_label}"
+    if _arch_consumer_fact_concept(row) in _SPI_RECIPIENT_CONCEPTS:
+        return f"hmrc/{target_variable}_count_income_band_{band_label}"
+    return f"hmrc/{target_variable}_income_band_{band_label}"
+
+
+def _income_band_bounds(row: Mapping[str, Any]) -> tuple[int, int | None] | None:
+    constraints = _mapping_value(row.get("universe_constraints")).get("constraints") or ()
+    lower: int | None = None
+    upper: int | None = None
+    for constraint in constraints:
+        if not isinstance(constraint, Mapping):
+            continue
+        if constraint.get("variable") != "total_income":
+            continue
+        operator = constraint.get("operator")
+        value = constraint.get("value")
+        if not isinstance(value, int):
+            continue
+        if operator in {">", ">="}:
+            lower = value
+        elif operator in {"<", "<="}:
+            upper = value
+    if lower is None:
+        return None
+    return lower, upper
 
 
 def _council_tax_target_name(
