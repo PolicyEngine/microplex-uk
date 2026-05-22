@@ -220,6 +220,11 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "benefit_cap_reduction",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_universal_credit.households": UKArchConceptMapping(
+        "dwp/uc_payment_dist",
+        "universal_credit",
+        aggregation=TargetAggregation.COUNT,
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -814,6 +819,13 @@ _SLC_REPAYMENT_ROLLUP_COMPONENTS = {
     "plan_5_part_time",
 }
 
+_UC_FAMILY_TYPE_VALUES = {
+    "single_no_children": "SINGLE",
+    "single_with_children": "LONE_PARENT",
+    "couple_no_children": "COUPLE_NO_CHILDREN",
+    "couple_with_children": "COUPLE_WITH_CHILDREN",
+}
+
 
 def _microplex_geography_code(
     geography_level: str,
@@ -919,6 +931,7 @@ def _constraint_filters(
     age_filters: list[TargetFilter] = []
     income_band_filters: list[TargetFilter] = []
     amount_filters: list[TargetFilter] = []
+    uc_payment_filters: list[TargetFilter] = []
     for constraint in universe_constraints.get("constraints") or ():
         if not isinstance(constraint, Mapping):
             continue
@@ -1035,6 +1048,20 @@ def _constraint_filters(
                     value=str(value).upper(),
                 )
             )
+        elif variable == "uk_universal_credit.monthly_award_amount":
+            target_filter = _uc_payment_amount_filter(operator, value)
+            if target_filter is not None:
+                uc_payment_filters.append(target_filter)
+        elif variable == "uk_universal_credit.family_type" and operator == "==":
+            family_type = _UC_FAMILY_TYPE_VALUES.get(str(value))
+            if family_type is not None:
+                filters.append(
+                    TargetFilter(
+                        feature="family_type",
+                        operator="==",
+                        value=family_type,
+                    )
+                )
     if concept in {
         "uk_student_support.maintenance_loan_recipients",
         "uk_student_support.targeted_support_recipients",
@@ -1059,7 +1086,14 @@ def _constraint_filters(
             filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
     age_filters.sort(key=_age_filter_sort_key)
     income_band_filters.sort(key=_income_band_filter_sort_key)
-    return (*age_filters, *income_band_filters, *filters, *amount_filters)
+    uc_payment_filters.sort(key=_uc_payment_filter_sort_key)
+    return (
+        *age_filters,
+        *income_band_filters,
+        *uc_payment_filters,
+        *filters,
+        *amount_filters,
+    )
 
 
 _SPI_RECIPIENT_CONCEPTS = frozenset(
@@ -1082,6 +1116,40 @@ def _income_band_filter_sort_key(target_filter: TargetFilter) -> tuple[int, str]
 
 def _age_filter_sort_key(target_filter: TargetFilter) -> tuple[int, str]:
     return _income_band_filter_sort_key(target_filter)
+
+
+def _uc_payment_filter_sort_key(target_filter: TargetFilter) -> tuple[int, str]:
+    lower_bound_operators = {">", ">="}
+    sort_group = 0 if str(target_filter.operator.value) in lower_bound_operators else 1
+    return (sort_group, str(target_filter.operator.value))
+
+
+def _uc_payment_amount_filter(
+    operator: object,
+    value: object,
+) -> TargetFilter | None:
+    if not isinstance(value, int | float):
+        return None
+    monthly_value = float(value)
+    if operator == ">":
+        return TargetFilter(
+            feature="universal_credit",
+            operator=">=",
+            value=(monthly_value + 0.01) * 12,
+        )
+    if operator == ">=":
+        return TargetFilter(
+            feature="universal_credit",
+            operator=">=",
+            value=monthly_value * 12,
+        )
+    if operator in {"<", "<="}:
+        return TargetFilter(
+            feature="universal_credit",
+            operator="<",
+            value=monthly_value * 12,
+        )
+    return None
 
 
 def _target_variable_for_arch_fact(
@@ -1186,6 +1254,8 @@ def _target_name_for_arch_fact(
         if base_name == "dwp/benefit_claimants":
             profile = _dwp_benefit_claimant_profile(row)
             return profile.name if profile is not None else base_name
+        if base_name == "dwp/uc_payment_dist":
+            return _uc_payment_distribution_target_name(base_name, row)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -1337,6 +1407,68 @@ def _pip_dl_target_name(base_name: str, row: Mapping[str, Any]) -> str:
         "enhanced": "dwp/pip_dl_enhanced_claimants",
     }
     return suffixes.get(str(layout.get("source_row_id")), base_name)
+
+
+def _uc_payment_distribution_target_name(
+    base_name: str,
+    row: Mapping[str, Any],
+) -> str:
+    family_type = _uc_family_type(row)
+    if family_type is None:
+        return base_name
+
+    bounds = _uc_payment_annual_bounds(row)
+    if bounds is None:
+        return base_name
+    lower, upper = bounds
+    if upper is None:
+        return f"{base_name}/{family_type}_annual_payment_nan_to_nan"
+    return (
+        f"{base_name}/{family_type}_annual_payment_"
+        f"{lower:_.0f}_to_{upper:_.0f}"
+    )
+
+
+def _uc_family_type(row: Mapping[str, Any]) -> str | None:
+    layout = _mapping_value(row.get("layout"))
+    measure_family_type = _UC_FAMILY_TYPE_VALUES.get(str(layout.get("measure_id")))
+    if measure_family_type is not None:
+        return measure_family_type
+
+    constraints = _mapping_value(row.get("universe_constraints")).get("constraints") or ()
+    for constraint in constraints:
+        if not isinstance(constraint, Mapping):
+            continue
+        if (
+            constraint.get("variable") == "uk_universal_credit.family_type"
+            and constraint.get("operator") == "=="
+        ):
+            return _UC_FAMILY_TYPE_VALUES.get(str(constraint.get("value")))
+    return None
+
+
+def _uc_payment_annual_bounds(row: Mapping[str, Any]) -> tuple[float, float | None] | None:
+    constraints = _mapping_value(row.get("universe_constraints")).get("constraints") or ()
+    lower: float | None = None
+    upper: float | None = None
+    for constraint in constraints:
+        if not isinstance(constraint, Mapping):
+            continue
+        if constraint.get("variable") != "uk_universal_credit.monthly_award_amount":
+            continue
+        value = constraint.get("value")
+        if not isinstance(value, int | float):
+            continue
+        operator = constraint.get("operator")
+        if operator == ">":
+            lower = (float(value) + 0.01) * 12
+        elif operator == ">=":
+            lower = float(value) * 12
+        elif operator in {"<", "<="}:
+            upper = float(value) * 12
+    if lower is None:
+        return None
+    return lower, upper
 
 
 def _student_loan_plan_value(plan: str) -> str:

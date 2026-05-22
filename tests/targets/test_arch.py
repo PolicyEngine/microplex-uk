@@ -659,6 +659,65 @@ def _dwp_benefit_cap_fact(
     return row
 
 
+def _dwp_uc_payment_distribution_fact(
+    *,
+    measure_id: str,
+    band_id: str,
+    value: float,
+    lower: float,
+    upper: float | None,
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_universal_credit.households",
+        value=value,
+        source_concept=(
+            "dwp.universal_credit_households_by_monthly_award_amount_and_family_type"
+        ),
+    )
+    row["period"] = {"type": "month", "value": "2025-05"}
+    row["entity"] = {"name": "household", "role": "universal_credit_household"}
+    row["aggregation"] = {"method": "count"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "dwp"
+    row["observed_measure"]["source_name"] = "dwp"
+    row["layout"] = {
+        "source_row_id": band_id,
+        "measure_id": measure_id,
+    }
+    constraints = [
+        {
+            "variable": "uk_universal_credit.monthly_award_band",
+            "operator": "==",
+            "value": band_id,
+        },
+        {
+            "variable": "uk_universal_credit.monthly_award_amount",
+            "operator": ">",
+            "value": lower,
+        },
+        {
+            "variable": "uk_universal_credit.family_type",
+            "operator": "==",
+            "value": measure_id,
+        },
+    ]
+    if upper is not None:
+        constraints.append(
+            {
+                "variable": "uk_universal_credit.monthly_award_amount",
+                "operator": "<=",
+                "value": upper,
+            }
+        )
+    row["universe_constraints"] = {
+        "domain": "uk_universal_credit",
+        "constraints": constraints,
+    }
+    row["lineage"]["source_record_id"] = f"dwp.uc_payment_dist.{band_id}.{measure_id}"
+    row["lineage"]["source_cell_keys"] = [f"cell-{band_id}-{measure_id}"]
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -1446,6 +1505,69 @@ def test_arch_provider_maps_benefit_cap_count_and_reduction_rollup(
     assert (
         total_reduction.metadata["target_adjustment"]
         == "monthly_band_midpoint_annualized_floor_to_1000"
+    )
+
+
+def test_arch_provider_maps_uc_payment_distribution(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _dwp_uc_payment_distribution_fact(
+                measure_id="single_no_children",
+                band_id="0_01_to_100",
+                value=42,
+                lower=0,
+                upper=100,
+            ),
+            _dwp_uc_payment_distribution_fact(
+                measure_id="single_with_children",
+                band_id="100_01_to_200",
+                value=99,
+                lower=100,
+                upper=200,
+            ),
+            _dwp_uc_payment_distribution_fact(
+                measure_id="couple_with_children",
+                band_id="2500_01_or_over",
+                value=7,
+                lower=2500,
+                upper=None,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "dwp/uc_payment_dist/SINGLE_annual_payment_0_to_1_200",
+        "dwp/uc_payment_dist/LONE_PARENT_annual_payment_1_200_to_2_400",
+        "dwp/uc_payment_dist/COUPLE_WITH_CHILDREN_annual_payment_nan_to_nan",
+    ]
+    assert all(target.entity is EntityType.HOUSEHOLD for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+    assert [target.value for target in targets] == [42, 99, 7]
+
+    single, lone_parent, top_band = targets
+    assert [(f.feature, f.operator, f.value) for f in single.filters] == [
+        ("universal_credit", FilterOperator.GTE, pytest.approx(0.12)),
+        ("universal_credit", FilterOperator.LT, 1200.0),
+        ("family_type", FilterOperator.EQ, "SINGLE"),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in lone_parent.filters] == [
+        ("universal_credit", FilterOperator.GTE, pytest.approx(1200.12)),
+        ("universal_credit", FilterOperator.LT, 2400.0),
+        ("family_type", FilterOperator.EQ, "LONE_PARENT"),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in top_band.filters] == [
+        ("universal_credit", FilterOperator.GTE, pytest.approx(30000.12)),
+        ("family_type", FilterOperator.EQ, "COUPLE_WITH_CHILDREN"),
+    ]
+    assert top_band.metadata["source_record_id"] == (
+        "dwp.uc_payment_dist.2500_01_or_over.couple_with_children"
     )
 
 
