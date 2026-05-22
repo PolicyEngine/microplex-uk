@@ -374,6 +374,64 @@ def _council_tax_band_fact(
     return row
 
 
+def _council_tax_band_d_fact(
+    *,
+    geography_id: str = "E06000001",
+    geography_name: str = "Hartlepool",
+    value: float = 2_560.2,
+    source_name: str = "mhclg",
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_housing.average_band_d_council_tax",
+        value=value,
+        geography_id=geography_id,
+        geography_level="local_authority",
+        geography_name=geography_name,
+        source_concept=(
+            f"{source_name}.average_band_d_council_tax_including_local_and_major_precepts"
+        ),
+    )
+    row["period"] = {"type": "fiscal_year", "value": "2026-27"}
+    row["aggregation"] = {"method": "mean"}
+    row["entity"] = {"name": "household", "role": "council_tax_payer"}
+    row["observed_measure"]["unit"] = "gbp"
+    row["source"]["source_name"] = source_name
+    row["observed_measure"]["source_name"] = source_name
+    row["layout"] = {
+        "source_row_id": geography_id.lower(),
+        "measure_id": "average_band_d",
+    }
+    return row
+
+
+def _council_tax_income_fact(
+    *,
+    geography_id: str = "W06000001",
+    geography_name: str = "Isle of Anglesey",
+    value: float = 63_114_620,
+    source_name: str = "stats_wales",
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_public_sector.council_tax_income",
+        value=value,
+        geography_id=geography_id,
+        geography_level="local_authority",
+        geography_name=geography_name,
+        source_concept=f"{source_name}.council_tax_income",
+    )
+    row["period"] = {"type": "fiscal_year", "value": "2026-27"}
+    row["aggregation"] = {"method": "sum"}
+    row["entity"] = {"name": "household", "role": "council_tax_payer"}
+    row["observed_measure"]["unit"] = "gbp"
+    row["source"]["source_name"] = source_name
+    row["observed_measure"]["source_name"] = source_name
+    row["layout"] = {
+        "source_row_id": geography_id.lower(),
+        "measure_id": "council_tax_income",
+    }
+    return row
+
+
 def _hmrc_spi_income_band_fact(
     *,
     concept: str,
@@ -1468,6 +1526,64 @@ def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:
     assert hartlepool_band_a.filters[1].value == "A"
     assert hartlepool_band_a.metadata["geo_code"] == "E06000001"
     assert hartlepool_band_a.metadata["geo_name"] == "Hartlepool UA"
+
+
+def test_arch_provider_maps_local_authority_band_d_amounts(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _council_tax_band_d_fact(
+                geography_id="E08000038",
+                geography_name="Barnsley",
+                value=2_325.955,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026)
+    ).targets
+
+    assert len(targets) == 1
+    target = targets[0]
+    assert target.name == "ons/council_tax_band_d/E08000016"
+    assert target.entity is EntityType.HOUSEHOLD
+    assert target.aggregation is TargetAggregation.MEAN
+    assert target.measure == "council_tax_band_d_amount"
+    assert target.value == 2_325.95
+    assert target.source == "ons"
+    assert target.filters[0].feature == "local_authority"
+    assert target.filters[0].operator is FilterOperator.EQ
+    assert target.filters[0].value == "E08000016"
+    assert target.metadata["geo_code"] == "E08000016"
+    assert target.metadata["source_geo_code"] == "E08000038"
+    assert target.metadata["source_value"] == 2_325.955
+    assert target.metadata["target_rounding"] == "round_to_2_decimal_places"
+    assert target.metadata["period_type"] == "fiscal_year"
+
+
+def test_arch_provider_maps_local_authority_council_tax_income(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(facts_path, [_council_tax_income_fact()])
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2026)
+    ).targets
+
+    assert len(targets) == 1
+    target = targets[0]
+    assert target.name == "housing/council_tax_net/W06000001"
+    assert target.entity is EntityType.HOUSEHOLD
+    assert target.aggregation is TargetAggregation.SUM
+    assert target.measure == "council_tax_less_benefit"
+    assert target.value == 63_114_620
+    assert target.source == "stats_wales"
+    assert target.filters[0].feature == "local_authority"
+    assert target.filters[0].operator is FilterOperator.EQ
+    assert target.filters[0].value == "W06000001"
+    assert target.metadata["geo_code"] == "W06000001"
+    assert target.metadata["period_type"] == "fiscal_year"
 
 
 def test_arch_provider_maps_hmrc_spi_income_band_targets(tmp_path: Path) -> None:

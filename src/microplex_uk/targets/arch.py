@@ -189,6 +189,15 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "council_tax_band",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_housing.average_band_d_council_tax": UKArchConceptMapping(
+        "ons/council_tax_band_d",
+        "council_tax_band_d_amount",
+        aggregation=TargetAggregation.MEAN,
+    ),
+    "uk_public_sector.council_tax_income": UKArchConceptMapping(
+        "housing/council_tax_net",
+        "council_tax_less_benefit",
+    ),
     "uk_housing.dwelling_count": UKArchConceptMapping(
         "ons/tenure",
         "tenure_type",
@@ -1015,6 +1024,13 @@ _UK_REGION_GSS_TO_NAME = {
     "W92000004": "Wales",
 }
 
+_UK_LOCAL_AUTHORITY_GSS_TO_MICROPLEX = {
+    # PE-UK currently calibrates to local_authorities_2021.csv codes. MHCLG's
+    # 2026 council-tax table has newer South Yorkshire authority codes.
+    "E08000038": "E08000016",
+    "E08000039": "E08000019",
+}
+
 _UK_COUNTRY_TO_TARGET_SLUG = {
     "E92000001": "england",
     "S92000003": "scotland",
@@ -1089,6 +1105,11 @@ def _microplex_geography_code(
         return _UK_COUNTRY_GSS_TO_MICROPLEX.get(str(geography_id), geography_id)
     if geography_level == "region":
         return _UK_REGION_GSS_TO_MICROPLEX.get(str(geography_id), geography_id)
+    if geography_level == "local_authority":
+        return _UK_LOCAL_AUTHORITY_GSS_TO_MICROPLEX.get(
+            str(geography_id),
+            geography_id,
+        )
     return geography_id
 
 
@@ -1159,6 +1180,8 @@ def _target_source_for_arch_fact(
         return "nts"
     if mapping.name in {"housing/rent_private", "housing/rent_social"}:
         return "ehs"
+    if mapping.name == "ons/council_tax_band_d":
+        return "ons"
     return source_name
 
 
@@ -1833,6 +1856,8 @@ def _target_name_for_arch_fact(
             return _slc_repayment_target_name(base_name, geography_id, row)
         if base_name == "voa/council_tax":
             return _council_tax_target_name(base_name, geography_id, row)
+        if base_name in {"ons/council_tax_band_d", "housing/council_tax_net"}:
+            return _local_authority_target_name(base_name, geography_id)
         if base_name == "hmrc/spi_income_band":
             return _spi_income_band_target_name(base_name, row, target_variable)
         if base_name == "ons/tenure":
@@ -1883,6 +1908,8 @@ def _target_value_for_arch_fact(
             * _PRHI_PRIVATE_RENT_MONTHS_PER_YEAR
             * _PRHI_PRIVATE_RENT_HOUSEHOLD_BASE
         )
+    if mapping.name == "ons/council_tax_band_d":
+        return round(value, 2)
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1934,6 +1961,14 @@ def _target_value_metadata(
             "source_value": _numeric_value(row.get("value")),
             "target_adjustment": "policyengine_property_income_scale_1_9",
         }
+    if mapping.name == "ons/council_tax_band_d":
+        value = _numeric_value(row.get("value"))
+        rounded_value = round(value, 2)
+        if rounded_value != value:
+            return {
+                "source_value": value,
+                "target_rounding": "round_to_2_decimal_places",
+            }
     if _arch_consumer_fact_concept(row) == "uk_demographics.live_birth_count":
         return {"target_proxy": "nrs_live_birth_count_for_babies_under_1"}
     if mapping.name == "dwp/pip_dl_claimants":
@@ -1946,6 +1981,11 @@ def _target_value_metadata(
 def _target_period_for_arch_fact(base_name: str, row: Mapping[str, Any]) -> int:
     if base_name in {"housing/rent_private", "housing/rent_social"}:
         return 2025
+    if base_name in {"ons/council_tax_band_d", "housing/council_tax_net"}:
+        period = _mapping_value(row.get("period"))
+        value = period.get("value")
+        if period.get("type") == "fiscal_year" and isinstance(value, str):
+            return int(value.split("-", maxsplit=1)[0])
     if base_name == "sss/scottish_child_payment":
         period = _mapping_value(row.get("period"))
         value = period.get("value")
@@ -1998,8 +2038,10 @@ def _council_tax_target_name(
     geography_id: object,
     row: Mapping[str, Any],
 ) -> str:
-    region = _microplex_geography_code("region", geography_id)
-    if not region:
+    geography_code = _UK_LOCAL_AUTHORITY_GSS_TO_MICROPLEX.get(
+        str(geography_id),
+    ) or _microplex_geography_code("region", geography_id)
+    if not geography_code:
         return base_name
     layout = _mapping_value(row.get("layout"))
     measure_id = str(layout.get("measure_id") or "")
@@ -2009,7 +2051,14 @@ def _council_tax_target_name(
         suffix = measure_id.removeprefix("band_").upper()
     else:
         return base_name
-    return f"{base_name}/{region}/{suffix}"
+    return f"{base_name}/{geography_code}/{suffix}"
+
+
+def _local_authority_target_name(base_name: str, geography_id: object) -> str:
+    geography_code = _microplex_geography_code("local_authority", geography_id)
+    if not geography_code:
+        return base_name
+    return f"{base_name}/{geography_code}"
 
 
 def _tenure_target_name(base_name: str, row: Mapping[str, Any]) -> str:
