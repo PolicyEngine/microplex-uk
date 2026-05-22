@@ -397,6 +397,23 @@ def _council_tax_band_d_fact(
     row["observed_measure"]["unit"] = "gbp"
     row["source"]["source_name"] = source_name
     row["observed_measure"]["source_name"] = source_name
+    row["source"]["source_table"] = (
+        "Council Tax levels set by local authorities in England 2026 to 2027 "
+        "Table 10 Local Authority Level Data"
+    )
+    row["observed_measure"]["source_table"] = row["source"]["source_table"]
+    row["source"]["url"] = (
+        "https://www.gov.uk/government/statistics/council-tax-levels-set-by-"
+        "local-authorities-in-england-2026-to-2027"
+    )
+    row["lineage"] = {
+        "source_record_id": (
+            "mhclg_council_tax_levels.fy2026_27.local_authority_band_d."
+            f"{geography_id.lower()}.average_band_d"
+        ),
+        "source_cell_keys": ["band-d-cell"],
+        "source_row_keys": ["band-d-row"],
+    }
     row["layout"] = {
         "source_row_id": geography_id.lower(),
         "measure_id": "average_band_d",
@@ -428,6 +445,49 @@ def _council_tax_income_fact(
     row["layout"] = {
         "source_row_id": geography_id.lower(),
         "measure_id": "council_tax_income",
+    }
+    return row
+
+
+def _council_tax_taxbase_fact(
+    *,
+    geography_id: str = "E06000001",
+    geography_name: str = "Hartlepool",
+    value: float = 69_069.6,
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_housing.council_taxbase_after_council_tax_support",
+        value=value,
+        geography_id=geography_id,
+        geography_level="local_authority",
+        geography_name=geography_name,
+        source_concept="mhclg.tax_base_after_allowance_for_council_tax_support",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2025}
+    row["aggregation"] = {"method": "sum"}
+    row["entity"] = {"name": "dwelling", "role": "band_d_equivalent_dwelling"}
+    row["observed_measure"]["unit"] = "band_d_equivalent_dwellings"
+    row["source"]["source_name"] = "mhclg"
+    row["observed_measure"]["source_name"] = "mhclg"
+    row["source"]["source_table"] = (
+        "Council Taxbase: Local authority level data for 2025 (revised)"
+    )
+    row["observed_measure"]["source_table"] = row["source"]["source_table"]
+    row["source"]["url"] = (
+        "https://www.gov.uk/government/statistics/council-taxbase-2025-in-"
+        "england"
+    )
+    row["lineage"] = {
+        "source_record_id": (
+            "mhclg_council_taxbase.cy2025.local_authority_taxbase_after_"
+            f"support.{geography_id.lower()}.taxbase_after_council_tax_support"
+        ),
+        "source_cell_keys": ["taxbase-cell"],
+        "source_row_keys": ["taxbase-row"],
+    }
+    row["layout"] = {
+        "source_row_id": geography_id.lower(),
+        "measure_id": "taxbase_after_council_tax_support",
     }
     return row
 
@@ -1583,6 +1643,77 @@ def test_arch_provider_maps_local_authority_council_tax_income(tmp_path: Path) -
     assert target.filters[0].operator is FilterOperator.EQ
     assert target.filters[0].value == "W06000001"
     assert target.metadata["geo_code"] == "W06000001"
+    assert target.metadata["period_type"] == "fiscal_year"
+
+
+def test_arch_provider_rolls_up_english_council_tax_net_targets(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    taxbase_value = 70_806.73
+    band_d_source_value = 2_325.955
+    _write_jsonl(
+        facts_path,
+        [
+            _council_tax_taxbase_fact(
+                geography_id="E08000038",
+                geography_name="Barnsley",
+                value=taxbase_value,
+            ),
+            _council_tax_band_d_fact(
+                geography_id="E08000038",
+                geography_name="Barnsley",
+                value=band_d_source_value,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(
+            period=2026,
+            names=("housing/council_tax_net/E08000016",),
+        )
+    ).targets
+
+    assert len(targets) == 1
+    target = targets[0]
+    rounded_band_d = round(band_d_source_value, 2)
+    assert target.name == "housing/council_tax_net/E08000016"
+    assert target.entity is EntityType.HOUSEHOLD
+    assert target.aggregation is TargetAggregation.SUM
+    assert target.measure == "council_tax_less_benefit"
+    assert target.value == pytest.approx(taxbase_value * rounded_band_d)
+    assert target.source == "mhclg"
+    assert target.units == "gbp"
+    assert target.filters[0].feature == "local_authority"
+    assert target.filters[0].operator is FilterOperator.EQ
+    assert target.filters[0].value == "E08000016"
+    assert target.metadata["geo_code"] == "E08000016"
+    assert target.metadata["source_geo_code"] == "E08000038"
+    assert target.metadata["source_record_id"] is None
+    assert target.metadata["source_record_ids"] == (
+        "mhclg_council_taxbase.cy2025.local_authority_taxbase_after_support."
+        "e08000038.taxbase_after_council_tax_support",
+        "mhclg_council_tax_levels.fy2026_27.local_authority_band_d."
+        "e08000038.average_band_d",
+    )
+    assert target.metadata["source_cell_keys"] == ("taxbase-cell", "band-d-cell")
+    assert target.metadata["source_row_keys"] == ("taxbase-row", "band-d-row")
+    assert target.metadata["component_values"] == {
+        "taxbase_after_council_tax_support": taxbase_value,
+        "average_band_d_council_tax": rounded_band_d,
+    }
+    assert target.metadata["source_component_values"] == {
+        "taxbase_after_council_tax_support": taxbase_value,
+        "average_band_d_council_tax": band_d_source_value,
+    }
+    assert target.metadata["rollup"] is True
+    assert (
+        target.metadata["target_adjustment"]
+        == "mhclg_taxbase_after_support_times_rounded_band_d_amount"
+    )
+    assert target.metadata["taxbase_period_value"] == 2025
+    assert target.metadata["band_d_period_value"] == "2026-27"
     assert target.metadata["period_type"] == "fiscal_year"
 
 

@@ -424,6 +424,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             specs.append(target)
         specs.extend(self._slc_repayment_rollup_targets(rows))
         specs.extend(self._benefit_cap_total_reduction_rollup_targets(rows))
+        specs.extend(self._council_tax_net_rollup_targets(rows))
         specs.extend(self._salary_sacrifice_relief_projection_targets(rows))
         specs.extend(self._ons_land_value_targets(rows))
 
@@ -772,6 +773,147 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                         "forecast_vintage": source.get("vintage"),
                         "period_type": _mapping_value(first.get("period")).get("type"),
                         "schema_version": first.get("schema_version"),
+                    },
+                )
+            )
+        return targets
+
+    def _council_tax_net_rollup_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_public_sector.council_tax_income" not in self.concept_mappings:
+            return []
+
+        taxbase_rows = [
+            row for row in rows if _is_mhclg_council_taxbase_after_support_fact(row)
+        ]
+        band_d_rows = [
+            row for row in rows if _is_mhclg_average_band_d_council_tax_fact(row)
+        ]
+        if not taxbase_rows or not band_d_rows:
+            return []
+
+        band_d_by_code = {
+            _microplex_geography_code(
+                "local_authority",
+                _mapping_value(row.get("geography")).get("id"),
+            ): row
+            for row in band_d_rows
+        }
+
+        targets: list[TargetSpec] = []
+        for taxbase_row in taxbase_rows:
+            taxbase_geography = _mapping_value(taxbase_row.get("geography"))
+            source_geography_id = taxbase_geography.get("id")
+            microplex_geo_code = _microplex_geography_code(
+                "local_authority",
+                source_geography_id,
+            )
+            band_d_row = band_d_by_code.get(microplex_geo_code)
+            if band_d_row is None:
+                continue
+
+            taxbase_source = _mapping_value(taxbase_row.get("source"))
+            band_d_source = _mapping_value(band_d_row.get("source"))
+            taxbase_measure = _mapping_value(taxbase_row.get("observed_measure"))
+            band_d_measure = _mapping_value(band_d_row.get("observed_measure"))
+            taxbase_lineage = _mapping_value(taxbase_row.get("lineage"))
+            band_d_lineage = _mapping_value(band_d_row.get("lineage"))
+            taxbase_period = _mapping_value(taxbase_row.get("period"))
+            band_d_period = _mapping_value(band_d_row.get("period"))
+            taxbase_layout = _mapping_value(taxbase_row.get("layout"))
+            band_d_layout = _mapping_value(band_d_row.get("layout"))
+
+            taxbase_value = _numeric_value(taxbase_row.get("value"))
+            band_d_source_value = _numeric_value(band_d_row.get("value"))
+            band_d_value = round(band_d_source_value, 2)
+            source_cell_keys = tuple(
+                taxbase_lineage.get("source_cell_keys") or (),
+            ) + tuple(band_d_lineage.get("source_cell_keys") or ())
+            source_row_keys = tuple(
+                taxbase_lineage.get("source_row_keys") or (),
+            ) + tuple(band_d_lineage.get("source_row_keys") or ())
+
+            targets.append(
+                TargetSpec(
+                    name=_local_authority_target_name(
+                        "housing/council_tax_net",
+                        source_geography_id,
+                    ),
+                    entity=EntityType.HOUSEHOLD,
+                    value=taxbase_value * band_d_value,
+                    period=_target_period_for_arch_fact(
+                        "ons/council_tax_band_d",
+                        band_d_row,
+                    ),
+                    measure="council_tax_less_benefit",
+                    aggregation=TargetAggregation.SUM,
+                    filters=_geography_filters(
+                        "local_authority",
+                        source_geography_id,
+                    ),
+                    source="mhclg",
+                    units="gbp",
+                    metadata={
+                        "variable": "council_tax_less_benefit",
+                        "geographic_level": "local_authority",
+                        "geo_code": microplex_geo_code,
+                        "geo_name": _microplex_geography_name_from_source(
+                            taxbase_geography,
+                        ),
+                        "source_geo_code": source_geography_id,
+                        "concept": "uk_public_sector.council_tax_income",
+                        "source_concept": (
+                            "mhclg.tax_base_after_allowance_for_council_tax_support"
+                            "_times_average_band_d_council_tax"
+                        ),
+                        "source_concepts": (
+                            taxbase_measure.get("source_concept"),
+                            band_d_measure.get("source_concept"),
+                        ),
+                        "source_table": (
+                            "MHCLG council taxbase 2025 and council tax levels "
+                            "2026-27"
+                        ),
+                        "source_tables": (
+                            taxbase_source.get("source_table")
+                            or taxbase_measure.get("source_table"),
+                            band_d_source.get("source_table")
+                            or band_d_measure.get("source_table"),
+                        ),
+                        "source_url": None,
+                        "source_urls": (
+                            taxbase_source.get("url"),
+                            band_d_source.get("url"),
+                        ),
+                        "source_record_id": None,
+                        "source_record_ids": (
+                            taxbase_lineage.get("source_record_id"),
+                            band_d_lineage.get("source_record_id"),
+                        ),
+                        "source_cell_keys": source_cell_keys,
+                        "source_row_keys": source_row_keys,
+                        "component_measure_ids": (
+                            taxbase_layout.get("measure_id"),
+                            band_d_layout.get("measure_id"),
+                        ),
+                        "component_values": {
+                            "taxbase_after_council_tax_support": taxbase_value,
+                            "average_band_d_council_tax": band_d_value,
+                        },
+                        "source_component_values": {
+                            "taxbase_after_council_tax_support": taxbase_value,
+                            "average_band_d_council_tax": band_d_source_value,
+                        },
+                        "rollup": True,
+                        "target_adjustment": (
+                            "mhclg_taxbase_after_support_times_rounded_band_d_amount"
+                        ),
+                        "taxbase_period_value": taxbase_period.get("value"),
+                        "band_d_period_value": band_d_period.get("value"),
+                        "period_type": band_d_period.get("type"),
+                        "schema_version": taxbase_row.get("schema_version"),
                     },
                 )
             )
@@ -1354,6 +1496,46 @@ def _is_ons_total_land_value_fact(row: Mapping[str, Any]) -> bool:
         and layout.get("measure_id") == "land_value"
         and geography.get("id") == "GBR"
     )
+
+
+def _is_mhclg_council_taxbase_after_support_fact(
+    row: Mapping[str, Any],
+) -> bool:
+    if (
+        _arch_consumer_fact_concept(row)
+        != "uk_housing.council_taxbase_after_council_tax_support"
+    ):
+        return False
+    if _arch_fact_source_name(row) != "mhclg":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    geography = _mapping_value(row.get("geography"))
+    return (
+        layout.get("measure_id") == "taxbase_after_council_tax_support"
+        and geography.get("level") == "local_authority"
+    )
+
+
+def _is_mhclg_average_band_d_council_tax_fact(
+    row: Mapping[str, Any],
+) -> bool:
+    if _arch_consumer_fact_concept(row) != "uk_housing.average_band_d_council_tax":
+        return False
+    if _arch_fact_source_name(row) != "mhclg":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    geography = _mapping_value(row.get("geography"))
+    return (
+        layout.get("measure_id") == "average_band_d"
+        and geography.get("level") == "local_authority"
+    )
+
+
+def _arch_fact_source_name(row: Mapping[str, Any]) -> str | None:
+    source = _mapping_value(row.get("source"))
+    observed_measure = _mapping_value(row.get("observed_measure"))
+    source_name = source.get("source_name") or observed_measure.get("source_name")
+    return str(source_name) if source_name is not None else None
 
 
 def _dwp_benefit_claimant_profile(
