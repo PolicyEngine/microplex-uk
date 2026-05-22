@@ -444,6 +444,92 @@ def _ons_tenure_fact(*, measure_id: str, value: float) -> dict:
     return row
 
 
+def _ons_population_projection_fact(
+    *,
+    source_row_id: str,
+    value: float,
+    constraints: list[dict] | None = None,
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_demographics.population",
+        value=value,
+        source_concept="ons.principal_population_projection_population",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2025}
+    row["entity"] = {
+        "name": "person",
+        "role": "projected_usual_resident_population",
+    }
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["aggregation"] = {"method": "count"}
+    row["layout"] = {
+        "source_row_id": source_row_id,
+        "measure_id": "population_count",
+    }
+    row["universe_constraints"] = {"domain": "uk_demographics"}
+    if constraints:
+        row["universe_constraints"]["constraints"] = constraints
+    return row
+
+
+def _nrs_under_16_fact(*, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_demographics.population_count",
+        value=value,
+        geography_id="S92000003",
+        source_concept="nrs.mid_year_population_under_16",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["entity"] = {"name": "person", "role": "usual_resident_population"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "nrs"
+    row["observed_measure"]["source_name"] = "nrs"
+    row["aggregation"] = {"method": "count"}
+    row["layout"] = {
+        "source_row_id": "scotland",
+        "measure_id": "children_under_16_count",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_demographics",
+        "constraints": [
+            {
+                "variable": "person.age",
+                "operator": "<",
+                "value": 16,
+            },
+            {
+                "variable": "person.age",
+                "operator": ">=",
+                "value": 0,
+            },
+        ],
+    }
+    return row
+
+
+def _nrs_live_birth_fact(*, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_demographics.live_birth_count",
+        value=value,
+        geography_id="S92000003",
+        source_concept="nrs.vital_events_live_births",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["entity"] = {"name": "person", "role": "live_birth"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "nrs"
+    row["observed_measure"]["source_name"] = "nrs"
+    row["aggregation"] = {"method": "count"}
+    row["layout"] = {
+        "source_row_id": "scotland",
+        "measure_id": "live_birth_count",
+    }
+    row["universe_constraints"] = {"domain": "uk_demographics"}
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -999,6 +1085,78 @@ def test_arch_provider_maps_ons_tenure_counts(tmp_path: Path) -> None:
     assert len(total.filters) == 1
     assert total.metadata["geo_code"] == "ENGLAND"
     assert total.metadata["source_geo_code"] == "E92000001"
+
+
+def test_arch_provider_maps_ons_and_nrs_demographic_counts(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_population_projection_fact(
+                source_row_id="all",
+                value=69_867_979,
+            ),
+            _ons_population_projection_fact(
+                source_row_id="female_0_14",
+                value=5_575_339,
+                constraints=[
+                    {
+                        "variable": "person.age",
+                        "operator": "<",
+                        "value": 15,
+                    },
+                    {
+                        "variable": "person.gender",
+                        "operator": "==",
+                        "value": "female",
+                    },
+                    {
+                        "variable": "person.age",
+                        "operator": ">=",
+                        "value": 0,
+                    },
+                ],
+            ),
+            _nrs_under_16_fact(value=896_833),
+            _nrs_live_birth_fact(value=45_763),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery()
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "ons/uk_population",
+        "ons/female_0_14",
+        "ons/scotland_children_under_16",
+        "ons/scotland_babies_under_1",
+    ]
+    assert all(target.entity is EntityType.PERSON for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+
+    uk_population, female_0_14, scotland_under_16, scotland_babies = targets
+    assert uk_population.filters == ()
+    assert [(f.feature, f.operator, f.value) for f in female_0_14.filters] == [
+        ("age", FilterOperator.GTE, 0),
+        ("age", FilterOperator.LT, 15),
+        ("gender", FilterOperator.EQ, "FEMALE"),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in scotland_under_16.filters] == [
+        ("country", FilterOperator.EQ, "SCOTLAND"),
+        ("age", FilterOperator.GTE, 0),
+        ("age", FilterOperator.LT, 16),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in scotland_babies.filters] == [
+        ("country", FilterOperator.EQ, "SCOTLAND"),
+        ("age", FilterOperator.GTE, 0),
+        ("age", FilterOperator.LT, 1),
+    ]
+    assert (
+        scotland_babies.metadata["target_proxy"]
+        == "nrs_live_birth_count_for_babies_under_1"
+    )
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:

@@ -175,6 +175,24 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "tenure_type",
         aggregation=TargetAggregation.COUNT,
     ),
+    "uk_demographics.population": UKArchConceptMapping(
+        "ons/demographics",
+        "age",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_demographics.population_count": UKArchConceptMapping(
+        "ons/demographics",
+        "age",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_demographics.live_birth_count": UKArchConceptMapping(
+        "ons/demographics",
+        "age",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -704,6 +722,7 @@ def _constraint_filters(
     concept = _arch_consumer_fact_concept(row)
     universe_constraints = _mapping_value(row.get("universe_constraints"))
     filters: list[TargetFilter] = []
+    age_filters: list[TargetFilter] = []
     income_band_filters: list[TargetFilter] = []
     amount_filters: list[TargetFilter] = []
     for constraint in universe_constraints.get("constraints") or ():
@@ -768,6 +787,22 @@ def _constraint_filters(
                     value=value,
                 )
             )
+        elif variable == "person.age":
+            age_filters.append(
+                TargetFilter(
+                    feature="age",
+                    operator=str(operator),
+                    value=value,
+                )
+            )
+        elif variable == "person.gender" and operator == "==":
+            filters.append(
+                TargetFilter(
+                    feature="gender",
+                    operator="==",
+                    value=str(value).upper(),
+                )
+            )
         elif variable == "total_income":
             income_band_filters.append(
                 TargetFilter(
@@ -800,8 +835,16 @@ def _constraint_filters(
         filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
     if concept in _SPI_RECIPIENT_CONCEPTS:
         filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
+    if concept == "uk_demographics.live_birth_count":
+        age_filters.extend(
+            (
+                TargetFilter(feature="age", operator=">=", value=0),
+                TargetFilter(feature="age", operator="<", value=1),
+            )
+        )
+    age_filters.sort(key=_age_filter_sort_key)
     income_band_filters.sort(key=_income_band_filter_sort_key)
-    return (*income_band_filters, *filters, *amount_filters)
+    return (*age_filters, *income_band_filters, *filters, *amount_filters)
 
 
 _SPI_RECIPIENT_CONCEPTS = frozenset(
@@ -820,6 +863,10 @@ def _income_band_filter_sort_key(target_filter: TargetFilter) -> tuple[int, str]
     lower_bound_operators = {">", ">="}
     sort_group = 0 if str(target_filter.operator.value) in lower_bound_operators else 1
     return (sort_group, str(target_filter.operator.value))
+
+
+def _age_filter_sort_key(target_filter: TargetFilter) -> tuple[int, str]:
+    return _income_band_filter_sort_key(target_filter)
 
 
 def _target_variable_for_arch_fact(
@@ -901,6 +948,8 @@ def _target_name_for_arch_fact(
             return _spi_income_band_target_name(base_name, row, target_variable)
         if base_name == "ons/tenure":
             return _tenure_target_name(base_name, row)
+        if base_name == "ons/demographics":
+            return _demographics_target_name(base_name, row)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -940,6 +989,8 @@ def _target_value_metadata(
             "source_value": _numeric_value(row.get("value")),
             "target_adjustment": "policyengine_property_income_scale_1_9",
         }
+    if _arch_consumer_fact_concept(row) == "uk_demographics.live_birth_count":
+        return {"target_proxy": "nrs_live_birth_count_for_babies_under_1"}
     return {}
 
 
@@ -1022,6 +1073,21 @@ def _tenure_target_name(base_name: str, row: Mapping[str, Any]) -> str:
     }
     suffix = suffixes.get(measure_id)
     return f"ons/{suffix}" if suffix else base_name
+
+
+def _demographics_target_name(base_name: str, row: Mapping[str, Any]) -> str:
+    layout = _mapping_value(row.get("layout"))
+    source_row_id = str(layout.get("source_row_id") or "")
+    measure_id = str(layout.get("measure_id") or "")
+    if source_row_id == "all":
+        return "ons/uk_population"
+    if source_row_id.startswith(("female_", "male_")):
+        return f"ons/{source_row_id}"
+    if measure_id == "children_under_16_count":
+        return "ons/scotland_children_under_16"
+    if measure_id == "live_birth_count":
+        return "ons/scotland_babies_under_1"
+    return base_name
 
 
 def _student_loan_plan_value(plan: str) -> str:
