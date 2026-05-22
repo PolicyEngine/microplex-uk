@@ -530,6 +530,135 @@ def _nrs_live_birth_fact(*, value: float) -> dict:
     return row
 
 
+def _dwp_pip_daily_living_fact(*, award_status: str, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_personal_independence_payment.daily_living_component_claimants",
+        value=value,
+        geography_id="DWP_EW_ABROAD",
+        geography_level="statistical_scope",
+        source_concept="dwp_foi.pip_daily_living_component_claimants_by_award_rate",
+    )
+    row["period"] = {"type": "month", "value": "2025-01"}
+    row["entity"] = {"name": "person", "role": "pip_claimant"}
+    row["aggregation"] = {"method": "count"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "dwp"
+    row["observed_measure"]["source_name"] = "dwp"
+    row["layout"] = {
+        "source_row_id": award_status,
+        "measure_id": "claimants",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_personal_independence_payment",
+        "constraints": [
+            {
+                "variable": "uk_personal_independence_payment.component",
+                "operator": "==",
+                "value": "daily_living",
+            },
+            {
+                "variable": (
+                    "uk_personal_independence_payment.daily_living_award_status"
+                ),
+                "operator": "==",
+                "value": award_status,
+            },
+            {
+                "variable": "uk_personal_independence_payment.rules",
+                "operator": "==",
+                "value": "normal_rules",
+            },
+        ],
+    }
+    return row
+
+
+def _dwp_benefit_claimants_fact(
+    *,
+    source_concept: str,
+    source_row_id: str,
+    value: float,
+) -> dict:
+    row = _consumer_fact(
+        concept="uk_social_security.benefit_claimants",
+        value=value,
+        source_concept=source_concept,
+    )
+    row["period"] = {"type": "month", "value": "2025-08"}
+    row["entity"] = {"name": "person", "role": "benefit_claimant"}
+    row["aggregation"] = {"method": "count"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "dwp"
+    row["observed_measure"]["source_name"] = "dwp"
+    row["layout"] = {
+        "source_row_id": source_row_id,
+        "measure_id": "claimants",
+    }
+    constraints = []
+    if source_concept == "dwp.benefit_claimants_by_benefit_type":
+        constraints.append(
+            {
+                "variable": "uk_social_security.benefit",
+                "operator": "==",
+                "value": source_row_id,
+            }
+        )
+    else:
+        constraints.extend(
+            [
+                {
+                    "variable": "uk_social_security.benefit",
+                    "operator": "==",
+                    "value": "employment_and_support_allowance",
+                },
+                {
+                    "variable": "uk_social_security.esa_claim_type",
+                    "operator": "==",
+                    "value": source_row_id,
+                },
+            ]
+        )
+    row["universe_constraints"] = {
+        "domain": "uk_social_security",
+        "constraints": constraints,
+    }
+    return row
+
+
+def _dwp_benefit_cap_fact(
+    *,
+    measure_id: str,
+    value: float,
+    constraints: list[dict] | None = None,
+) -> dict:
+    source_concept = (
+        "dwp.benefit_cap_point_in_time_uc_capped_households"
+        if measure_id == "total"
+        else "dwp.benefit_cap_point_in_time_uc_capped_households_by_monthly_amount_capped"
+    )
+    row = _consumer_fact(
+        concept="uk_benefit_cap.capped_universal_credit_households",
+        value=value,
+        source_concept=source_concept,
+    )
+    row["period"] = {"type": "month", "value": "2025-11"}
+    row["entity"] = {"name": "household", "role": "universal_credit_household"}
+    row["aggregation"] = {"method": "count"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = "dwp"
+    row["observed_measure"]["source_name"] = "dwp"
+    row["layout"] = {
+        "source_row_id": "gb_total",
+        "measure_id": measure_id,
+    }
+    row["universe_constraints"] = {"domain": "uk_benefit_cap"}
+    if constraints is not None:
+        row["universe_constraints"]["constraints"] = constraints
+    row["lineage"]["source_record_id"] = f"dwp.benefit_cap.{measure_id}"
+    row["lineage"]["source_cell_keys"] = [f"cell-{measure_id}"]
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -1156,6 +1285,167 @@ def test_arch_provider_maps_ons_and_nrs_demographic_counts(tmp_path: Path) -> No
     assert (
         scotland_babies.metadata["target_proxy"]
         == "nrs_live_birth_count_for_babies_under_1"
+    )
+
+
+def test_arch_provider_maps_dwp_claimant_counts(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _dwp_pip_daily_living_fact(
+                award_status="enhanced",
+                value=1_608_000,
+            ),
+            _dwp_pip_daily_living_fact(
+                award_status="standard",
+                value=1_283_000,
+            ),
+            _dwp_benefit_claimants_fact(
+                source_concept="dwp.benefit_claimants_by_benefit_type",
+                source_row_id="state_pension",
+                value=13_212_000,
+            ),
+            _dwp_benefit_claimants_fact(
+                source_concept="dwp.benefit_claimants_by_benefit_type",
+                source_row_id="employment_and_support_allowance",
+                value=999_000,
+            ),
+            _dwp_benefit_claimants_fact(
+                source_concept=(
+                    "dwp.employment_and_support_allowance_claimants_by_claim_type"
+                ),
+                source_row_id="contributions_based",
+                value=620_000,
+            ),
+            _dwp_benefit_claimants_fact(
+                source_concept=(
+                    "dwp.employment_and_support_allowance_claimants_by_claim_type"
+                ),
+                source_row_id="income_related",
+                value=180_000,
+            ),
+            _dwp_benefit_claimants_fact(
+                source_concept="dwp.benefit_claimants_by_benefit_type",
+                source_row_id="jobseekers_allowance",
+                value=71_000,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "dwp/pip_dl_enhanced_claimants",
+        "dwp/pip_dl_standard_claimants",
+        "dwp/esa_claimants",
+        "dwp/esa_contrib_claimants",
+        "dwp/esa_income_claimants",
+        "dwp/jsa_claimants",
+    ]
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+
+    pip_enhanced, pip_standard, esa, esa_contrib, esa_income, jsa = targets
+    assert pip_enhanced.entity is EntityType.PERSON
+    assert [(f.feature, f.operator, f.value) for f in pip_enhanced.filters] == [
+        ("pip_dl_category", FilterOperator.EQ, "ENHANCED"),
+    ]
+    assert pip_standard.filters[0].value == "STANDARD"
+    assert (
+        pip_standard.metadata["target_scope"]
+        == "dwp_england_wales_abroad_working_age_normal_rules"
+    )
+
+    assert esa.entity is EntityType.BENEFIT_UNIT
+    assert esa.filters[0].feature == "esa"
+    assert esa.filters[0].operator is FilterOperator.GT
+    assert esa.filters[0].value == 0
+    assert esa_contrib.entity is EntityType.PERSON
+    assert esa_contrib.filters[0].feature == "esa_contrib"
+    assert esa_income.entity is EntityType.BENEFIT_UNIT
+    assert esa_income.filters[0].feature == "esa_income"
+    assert jsa.entity is EntityType.PERSON
+    assert jsa.filters[0].feature == "jsa_contrib"
+
+
+def test_arch_provider_maps_benefit_cap_count_and_reduction_rollup(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _dwp_benefit_cap_fact(measure_id="total", value=110_637),
+            _dwp_benefit_cap_fact(
+                measure_id="up_to_100",
+                value=10,
+                constraints=[
+                    {
+                        "variable": "uk_benefit_cap.monthly_reduction_amount",
+                        "operator": "<=",
+                        "value": 100,
+                    }
+                ],
+            ),
+            _dwp_benefit_cap_fact(
+                measure_id="100_01_to_200",
+                value=20,
+                constraints=[
+                    {
+                        "variable": "uk_benefit_cap.monthly_reduction_amount",
+                        "operator": ">",
+                        "value": 100,
+                    },
+                    {
+                        "variable": "uk_benefit_cap.monthly_reduction_amount",
+                        "operator": "<=",
+                        "value": 200,
+                    },
+                ],
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "dwp/benefit_capped_households",
+        "dwp/benefit_cap_total_reduction",
+    ]
+
+    capped_count, total_reduction = targets
+    assert capped_count.entity is EntityType.HOUSEHOLD
+    assert capped_count.aggregation is TargetAggregation.COUNT
+    assert capped_count.measure is None
+    assert [(f.feature, f.operator, f.value) for f in capped_count.filters] == [
+        ("benefit_cap_reduction", FilterOperator.GT, 0),
+    ]
+
+    assert total_reduction.entity is EntityType.HOUSEHOLD
+    assert total_reduction.aggregation is TargetAggregation.SUM
+    assert total_reduction.measure == "benefit_cap_reduction"
+    assert total_reduction.units == "gbp"
+    assert total_reduction.value == 42_000
+    assert total_reduction.metadata["rollup"] is True
+    assert total_reduction.metadata["component_measure_ids"] == (
+        "up_to_100",
+        "100_01_to_200",
+    )
+    assert total_reduction.metadata["source_record_ids"] == (
+        "dwp.benefit_cap.up_to_100",
+        "dwp.benefit_cap.100_01_to_200",
+    )
+    assert total_reduction.metadata["source_midpoint_annualized_value"] == pytest.approx(
+        42_001.8
+    )
+    assert (
+        total_reduction.metadata["target_adjustment"]
+        == "monthly_band_midpoint_annualized_floor_to_1000"
     )
 
 

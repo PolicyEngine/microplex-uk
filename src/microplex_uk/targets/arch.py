@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,15 @@ class UKArchConceptMapping:
     variable: str
     aggregation: TargetAggregation = TargetAggregation.SUM
     entity: EntityType = EntityType.HOUSEHOLD
+
+
+@dataclass(frozen=True)
+class _DWPBenefitClaimantProfile:
+    """PolicyEngine target profile for one DWP claimant-count source row."""
+
+    name: str
+    variable: str
+    entity: EntityType
 
 
 UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
@@ -193,6 +203,23 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         aggregation=TargetAggregation.COUNT,
         entity=EntityType.PERSON,
     ),
+    "uk_personal_independence_payment.daily_living_component_claimants": UKArchConceptMapping(
+        "dwp/pip_dl_claimants",
+        "pip_dl_category",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
+    "uk_social_security.benefit_claimants": UKArchConceptMapping(
+        "dwp/benefit_claimants",
+        "benefit_claimants",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.HOUSEHOLD,
+    ),
+    "uk_benefit_cap.capped_universal_credit_households": UKArchConceptMapping(
+        "dwp/benefit_capped_households",
+        "benefit_cap_reduction",
+        aggregation=TargetAggregation.COUNT,
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -334,6 +361,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 continue
             specs.append(target)
         specs.extend(self._slc_repayment_rollup_targets(rows))
+        specs.extend(self._benefit_cap_total_reduction_rollup_targets(rows))
 
         selected_specs: list[TargetSpec] = []
         for target in specs:
@@ -366,7 +394,11 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         mapping = self.concept_mappings.get(concept)
         if mapping is None:
             return None
+        if not _is_supported_arch_fact(mapping, row):
+            return None
         if _is_slc_repayment_rollup_component(row):
+            return None
+        if _is_benefit_cap_total_reduction_rollup_component(row):
             return None
 
         geography = _mapping_value(row.get("geography"))
@@ -391,6 +423,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         period = _target_period_for_arch_fact(mapping.name, row)
         target_value = _target_value_for_arch_fact(mapping, row, target_variable)
         value_metadata = _target_value_metadata(mapping, row, target_variable)
+        entity = _target_entity_for_arch_fact(mapping, row, target_variable)
 
         return TargetSpec(
             name=_target_name_for_arch_fact(
@@ -399,7 +432,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 row,
                 target_variable,
             ),
-            entity=mapping.entity,
+            entity=entity,
             value=target_value,
             period=period,
             measure=(
@@ -556,6 +589,117 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                         },
                     )
                 )
+        return targets
+
+    def _benefit_cap_total_reduction_rollup_targets(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+    ) -> list[TargetSpec]:
+        if "uk_benefit_cap.capped_universal_credit_households" not in self.concept_mappings:
+            return []
+        component_rows = [
+            row
+            for row in rows
+            if _is_benefit_cap_total_reduction_rollup_component(row)
+        ]
+        if not component_rows:
+            return []
+
+        grouped_rows: dict[tuple[object, object, object], list[Mapping[str, Any]]] = {}
+        for row in component_rows:
+            period = _mapping_value(row.get("period"))
+            geography = _mapping_value(row.get("geography"))
+            key = (period.get("type"), period.get("value"), geography.get("id"))
+            grouped_rows.setdefault(key, []).append(row)
+
+        targets: list[TargetSpec] = []
+        for group in grouped_rows.values():
+            if not group:
+                continue
+            first = group[0]
+            geography = _mapping_value(first.get("geography"))
+            source = _mapping_value(first.get("source"))
+            observed_measure = _mapping_value(first.get("observed_measure"))
+            concept_alignment = _mapping_value(first.get("concept_alignment"))
+            geography_level = _microplex_geographic_level(geography)
+            geography_id = geography.get("id")
+            microplex_geo_code = _microplex_geography_code(geography_level, geography_id)
+            source_name = str(
+                source.get("source_name")
+                or observed_measure.get("source_name")
+                or "arch"
+            )
+            component_values = {
+                str(_mapping_value(row.get("layout")).get("measure_id")): _numeric_value(
+                    row.get("value")
+                )
+                for row in group
+            }
+            raw_annualized_value = sum(
+                _numeric_value(row.get("value"))
+                * _benefit_cap_monthly_reduction_midpoint(row)
+                * 12
+                for row in group
+            )
+            target_value = math.floor(raw_annualized_value / 1_000) * 1_000
+            lineage_records = tuple(
+                _mapping_value(component.get("lineage")).get("source_record_id")
+                for component in group
+            )
+            source_cell_keys = tuple(
+                cell_key
+                for component in group
+                for cell_key in (
+                    _mapping_value(component.get("lineage")).get("source_cell_keys")
+                    or ()
+                )
+            )
+            source_row_keys = tuple(
+                row_key
+                for component in group
+                for row_key in (
+                    _mapping_value(component.get("lineage")).get("source_row_keys")
+                    or ()
+                )
+            )
+            targets.append(
+                TargetSpec(
+                    name="dwp/benefit_cap_total_reduction",
+                    entity=EntityType.HOUSEHOLD,
+                    value=target_value,
+                    period=_arch_consumer_fact_period(first),
+                    measure="benefit_cap_reduction",
+                    aggregation=TargetAggregation.SUM,
+                    filters=_geography_filters(geography_level, geography_id),
+                    source=source_name,
+                    units="gbp",
+                    metadata={
+                        "variable": "benefit_cap_reduction",
+                        "geographic_level": geography_level,
+                        "geo_code": microplex_geo_code,
+                        "geo_name": _microplex_geography_name_from_source(geography),
+                        "source_geo_code": geography_id,
+                        "concept": "uk_benefit_cap.capped_universal_credit_households",
+                        "source_concept": concept_alignment.get("source_concept")
+                        or observed_measure.get("source_concept"),
+                        "source_table": source.get("source_table")
+                        or observed_measure.get("source_table"),
+                        "source_url": source.get("url"),
+                        "source_record_id": None,
+                        "source_record_ids": lineage_records,
+                        "source_cell_keys": source_cell_keys,
+                        "source_row_keys": source_row_keys,
+                        "component_measure_ids": tuple(component_values),
+                        "component_values": component_values,
+                        "rollup": True,
+                        "source_midpoint_annualized_value": raw_annualized_value,
+                        "target_adjustment": "monthly_band_midpoint_annualized_floor_to_1000",
+                        "forecast_vintage": source.get("vintage"),
+                        "period_type": _mapping_value(first.get("period")).get("type"),
+                        "schema_version": first.get("schema_version"),
+                    },
+                )
+            )
         return targets
 
 
@@ -715,6 +859,56 @@ def _geography_filters(
     )
 
 
+_DWP_BENEFIT_CLAIMANT_PROFILES = {
+    ("dwp.benefit_claimants_by_benefit_type", "employment_and_support_allowance"): _DWPBenefitClaimantProfile(
+        "dwp/esa_claimants",
+        "esa",
+        EntityType.BENEFIT_UNIT,
+    ),
+    ("dwp.benefit_claimants_by_benefit_type", "jobseekers_allowance"): _DWPBenefitClaimantProfile(
+        "dwp/jsa_claimants",
+        "jsa_contrib",
+        EntityType.PERSON,
+    ),
+    ("dwp.employment_and_support_allowance_claimants_by_claim_type", "contributions_based"): _DWPBenefitClaimantProfile(
+        "dwp/esa_contrib_claimants",
+        "esa_contrib",
+        EntityType.PERSON,
+    ),
+    ("dwp.employment_and_support_allowance_claimants_by_claim_type", "income_related"): _DWPBenefitClaimantProfile(
+        "dwp/esa_income_claimants",
+        "esa_income",
+        EntityType.BENEFIT_UNIT,
+    ),
+}
+
+
+def _is_supported_arch_fact(
+    mapping: UKArchConceptMapping,
+    row: Mapping[str, Any],
+) -> bool:
+    if mapping.name == "dwp/benefit_claimants":
+        return _dwp_benefit_claimant_profile(row) is not None
+    if mapping.name == "dwp/benefit_capped_households":
+        layout = _mapping_value(row.get("layout"))
+        return str(layout.get("measure_id")) == "total" or (
+            _is_benefit_cap_total_reduction_rollup_component(row)
+        )
+    return True
+
+
+def _dwp_benefit_claimant_profile(
+    row: Mapping[str, Any],
+) -> _DWPBenefitClaimantProfile | None:
+    concept_alignment = _mapping_value(row.get("concept_alignment"))
+    layout = _mapping_value(row.get("layout"))
+    key = (
+        str(concept_alignment.get("source_concept")),
+        str(layout.get("source_row_id")),
+    )
+    return _DWP_BENEFIT_CLAIMANT_PROFILES.get(key)
+
+
 def _constraint_filters(
     row: Mapping[str, Any],
     target_variable: str,
@@ -828,6 +1022,19 @@ def _constraint_filters(
                         value=value,
                     )
                 )
+        elif (
+            variable
+            == "uk_personal_independence_payment.daily_living_award_status"
+            and operator == "=="
+            and target_variable == "pip_dl_category"
+        ):
+            filters.append(
+                TargetFilter(
+                    feature="pip_dl_category",
+                    operator="==",
+                    value=str(value).upper(),
+                )
+            )
     if concept in {
         "uk_student_support.maintenance_loan_recipients",
         "uk_student_support.targeted_support_recipients",
@@ -842,6 +1049,14 @@ def _constraint_filters(
                 TargetFilter(feature="age", operator="<", value=1),
             )
         )
+    if concept == "uk_social_security.benefit_claimants" and (
+        _dwp_benefit_claimant_profile(row) is not None
+    ):
+        filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
+    if concept == "uk_benefit_cap.capped_universal_credit_households":
+        layout = _mapping_value(row.get("layout"))
+        if str(layout.get("measure_id")) == "total":
+            filters.append(TargetFilter(feature=target_variable, operator=">", value=0))
     age_filters.sort(key=_age_filter_sort_key)
     income_band_filters.sort(key=_income_band_filter_sort_key)
     return (*age_filters, *income_band_filters, *filters, *amount_filters)
@@ -874,6 +1089,10 @@ def _target_variable_for_arch_fact(
     row: Mapping[str, Any],
 ) -> str:
     layout = _mapping_value(row.get("layout"))
+    if mapping.name == "dwp/benefit_claimants":
+        profile = _dwp_benefit_claimant_profile(row)
+        if profile is not None:
+            return profile.variable
     if mapping.name in {
         "slc/targeted_support_recipients",
         "slc/targeted_support_spend",
@@ -889,6 +1108,18 @@ def _target_variable_for_arch_fact(
     if source_row_id == "class_1_secondary_employer":
         return "ni_employer"
     return "ni_employee"
+
+
+def _target_entity_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    row: Mapping[str, Any],
+    target_variable: str,
+) -> EntityType:
+    if mapping.name == "dwp/benefit_claimants":
+        profile = _dwp_benefit_claimant_profile(row)
+        if profile is not None:
+            return profile.entity
+    return mapping.entity
 
 
 def _target_name_for_arch_fact(
@@ -950,6 +1181,11 @@ def _target_name_for_arch_fact(
             return _tenure_target_name(base_name, row)
         if base_name == "ons/demographics":
             return _demographics_target_name(base_name, row)
+        if base_name == "dwp/pip_dl_claimants":
+            return _pip_dl_target_name(base_name, row)
+        if base_name == "dwp/benefit_claimants":
+            profile = _dwp_benefit_claimant_profile(row)
+            return profile.name if profile is not None else base_name
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -991,6 +1227,10 @@ def _target_value_metadata(
         }
     if _arch_consumer_fact_concept(row) == "uk_demographics.live_birth_count":
         return {"target_proxy": "nrs_live_birth_count_for_babies_under_1"}
+    if mapping.name == "dwp/pip_dl_claimants":
+        return {
+            "target_scope": "dwp_england_wales_abroad_working_age_normal_rules",
+        }
     return {}
 
 
@@ -1090,6 +1330,15 @@ def _demographics_target_name(base_name: str, row: Mapping[str, Any]) -> str:
     return base_name
 
 
+def _pip_dl_target_name(base_name: str, row: Mapping[str, Any]) -> str:
+    layout = _mapping_value(row.get("layout"))
+    suffixes = {
+        "standard": "dwp/pip_dl_standard_claimants",
+        "enhanced": "dwp/pip_dl_enhanced_claimants",
+    }
+    return suffixes.get(str(layout.get("source_row_id")), base_name)
+
+
 def _student_loan_plan_value(plan: str) -> str:
     return _STUDENT_LOAN_PLAN_VALUES.get(plan, plan)
 
@@ -1114,6 +1363,42 @@ def _is_slc_repayment_rollup_component(row: Mapping[str, Any]) -> bool:
         return False
     layout = _mapping_value(row.get("layout"))
     return str(layout.get("measure_id")) in _SLC_REPAYMENT_ROLLUP_COMPONENTS
+
+
+def _is_benefit_cap_total_reduction_rollup_component(
+    row: Mapping[str, Any],
+) -> bool:
+    if _arch_consumer_fact_concept(row) != "uk_benefit_cap.capped_universal_credit_households":
+        return False
+    layout = _mapping_value(row.get("layout"))
+    measure_id = str(layout.get("measure_id"))
+    return measure_id not in {"", "None", "total"}
+
+
+def _benefit_cap_monthly_reduction_midpoint(row: Mapping[str, Any]) -> float:
+    constraints = _mapping_value(row.get("universe_constraints")).get("constraints") or ()
+    lower: float | None = None
+    upper: float | None = None
+    for constraint in constraints:
+        if not isinstance(constraint, Mapping):
+            continue
+        if constraint.get("variable") != "uk_benefit_cap.monthly_reduction_amount":
+            continue
+        value = constraint.get("value")
+        if not isinstance(value, int | float):
+            continue
+        operator = constraint.get("operator")
+        if operator in {">", ">="}:
+            lower = float(value) + (0.01 if operator == ">" else 0.0)
+        elif operator in {"<", "<="}:
+            upper = float(value) - (0.01 if operator == "<" else 0.0)
+    if lower is None and upper is None:
+        raise ValueError("Benefit cap band row has no monthly reduction bounds")
+    if lower is None:
+        lower = 0.01
+    if upper is None:
+        upper = lower + 100
+    return (lower + upper) / 2
 
 
 def _numeric_value(value: object) -> float:
