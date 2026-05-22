@@ -113,6 +113,36 @@ def _salary_sacrifice_relief_fact(
     return row
 
 
+def _private_school_pupil_fact(*, value: float) -> dict:
+    row = _consumer_fact(
+        concept="isc.independent_school_pupil_count",
+        value=value,
+        source_concept="isc.census_2024.isc_member_school_pupils",
+    )
+    row["aggregation"] = {"method": "count"}
+    row["entity"] = {"name": "person", "role": "independent_school_pupil"}
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["observed_measure"]["unit"] = "persons"
+    row["source"]["source_name"] = "isc"
+    row["observed_measure"]["source_name"] = "isc"
+    row["universe_constraints"] = {
+        "domain": "education",
+        "constraints": [
+            {
+                "variable": "school.sector",
+                "operator": "==",
+                "value": "independent",
+            },
+            {
+                "variable": "school.membership",
+                "operator": "==",
+                "value": "isc_member",
+            },
+        ],
+    }
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -262,6 +292,34 @@ def test_arch_provider_maps_salary_sacrifice_relief_tax_year(tmp_path: Path) -> 
         "ni_employer",
     ]
     assert all(target.period == 2024 for target in targets)
+
+
+def test_arch_provider_maps_private_school_student_count(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _private_school_pupil_fact(value=556_551),
+        ],
+    )
+
+    target = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2024)
+    ).targets[0]
+
+    assert target.name == "obr/private_school_students"
+    assert target.source == "isc"
+    assert target.entity is EntityType.PERSON
+    assert target.aggregation is TargetAggregation.COUNT
+    assert target.measure is None
+    assert target.filters[0].feature == "attends_private_school"
+    assert target.filters[0].operator is FilterOperator.EQ
+    assert target.filters[0].value is True
+    assert target.metadata["concept"] == "isc.independent_school_pupil_count"
+    assert (
+        target.metadata["source_concept"]
+        == "isc.census_2024.isc_member_school_pupils"
+    )
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:

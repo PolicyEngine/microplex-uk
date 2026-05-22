@@ -141,6 +141,12 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         aggregation=TargetAggregation.COUNT,
         entity=EntityType.PERSON,
     ),
+    "isc.independent_school_pupil_count": UKArchConceptMapping(
+        "obr/private_school_students",
+        "attends_private_school",
+        aggregation=TargetAggregation.COUNT,
+        entity=EntityType.PERSON,
+    ),
     "uk_pension_tax_relief.income_tax_relief_from_salary_sacrifice": UKArchConceptMapping(
         "hmrc/salary_sacrifice_it_relief",
         "income_tax",
@@ -352,6 +358,13 @@ def _constraint_filters(
                     value=value,
                 )
             )
+        elif (
+            variable == "school.sector"
+            and operator == "=="
+            and value == "independent"
+            and target_variable == "attends_private_school"
+        ):
+            filters.append(TargetFilter(feature=target_variable, operator="==", value=True))
     return (*filters, *amount_filters)
 
 
