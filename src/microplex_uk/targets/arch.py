@@ -155,6 +155,21 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "hmrc/salary_sacrifice_nics_relief",
         "ni_employee",
     ),
+    "uk_personal_income.savings_interest_income": UKArchConceptMapping(
+        "ons/savings_interest_income",
+        "savings_interest_income",
+        entity=EntityType.PERSON,
+    ),
+    "uk_public_sector.scottish_child_payment_expenditure": UKArchConceptMapping(
+        "sss/scottish_child_payment",
+        "scottish_child_payment",
+        entity=EntityType.PERSON,
+    ),
+    "uk_housing.council_tax_chargeable_dwellings": UKArchConceptMapping(
+        "voa/council_tax",
+        "council_tax_band",
+        aggregation=TargetAggregation.COUNT,
+    ),
     "uk_student_loans.borrowers_liable_to_repay": UKArchConceptMapping(
         "slc/borrowers_liable",
         "student_loan_plan",
@@ -284,7 +299,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             or observed_measure.get("source_name")
             or "arch"
         )
-        period = _arch_consumer_fact_period(row)
+        period = _target_period_for_arch_fact(mapping.name, row)
 
         return TargetSpec(
             name=_target_name_for_arch_fact(mapping.name, geography_id, row),
@@ -304,8 +319,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 "variable": target_variable,
                 "geographic_level": geography_level,
                 "geo_code": microplex_geo_code,
-                "geo_name": geography.get("name")
-                or _microplex_geography_name(geography_id),
+                "geo_name": _microplex_geography_name_from_source(geography),
                 "source_geo_code": geography_id,
                 "concept": concept,
                 "source_concept": concept_alignment.get("source_concept")
@@ -421,8 +435,9 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                             "variable": "student_loan_repayment",
                             "geographic_level": geography_level,
                             "geo_code": microplex_geo_code,
-                            "geo_name": geography.get("name")
-                            or _microplex_geography_name(geography_id),
+                            "geo_name": _microplex_geography_name_from_source(
+                                geography
+                            ),
                             "source_geo_code": geography_id,
                             "concept": "uk_student_loans.net_repayments_posted",
                             "source_concept": concept_alignment.get("source_concept")
@@ -507,6 +522,34 @@ _UK_COUNTRY_GSS_TO_NAME = {
     "N92000002": "Northern Ireland",
 }
 
+_UK_REGION_GSS_TO_MICROPLEX = {
+    "E12000001": "NORTH_EAST",
+    "E12000002": "NORTH_WEST",
+    "E12000003": "YORKSHIRE",
+    "E12000004": "EAST_MIDLANDS",
+    "E12000005": "WEST_MIDLANDS",
+    "E12000006": "EAST_OF_ENGLAND",
+    "E12000007": "LONDON",
+    "E12000008": "SOUTH_EAST",
+    "E12000009": "SOUTH_WEST",
+    "S92000003": "SCOTLAND",
+    "W92000004": "WALES",
+}
+
+_UK_REGION_GSS_TO_NAME = {
+    "E12000001": "North East",
+    "E12000002": "North West",
+    "E12000003": "Yorkshire and the Humber",
+    "E12000004": "East Midlands",
+    "E12000005": "West Midlands",
+    "E12000006": "East of England",
+    "E12000007": "London",
+    "E12000008": "South East",
+    "E12000009": "South West",
+    "S92000003": "Scotland",
+    "W92000004": "Wales",
+}
+
 _UK_COUNTRY_TO_TARGET_SLUG = {
     "E92000001": "england",
     "S92000003": "scotland",
@@ -537,11 +580,25 @@ def _microplex_geography_code(
 ) -> object:
     if geography_level == "country":
         return _UK_COUNTRY_GSS_TO_MICROPLEX.get(str(geography_id), geography_id)
+    if geography_level == "region":
+        return _UK_REGION_GSS_TO_MICROPLEX.get(str(geography_id), geography_id)
     return geography_id
 
 
 def _microplex_geography_name(geography_id: object) -> str | None:
-    return _UK_COUNTRY_GSS_TO_NAME.get(str(geography_id))
+    return _UK_COUNTRY_GSS_TO_NAME.get(str(geography_id)) or _UK_REGION_GSS_TO_NAME.get(
+        str(geography_id)
+    )
+
+
+def _microplex_geography_name_from_source(
+    geography: Mapping[str, Any],
+) -> object:
+    geography_id = geography.get("id")
+    source_name = geography.get("name")
+    if source_name and source_name != geography_id:
+        return source_name
+    return _microplex_geography_name(geography_id)
 
 
 def _geography_filters(
@@ -621,6 +678,14 @@ def _constraint_filters(
                     feature="student_loan_repayments",
                     operator=">",
                     value=0,
+                )
+            )
+        elif variable == "council_tax_band" and operator == "==":
+            filters.append(
+                TargetFilter(
+                    feature="council_tax_band",
+                    operator="==",
+                    value=value,
                 )
             )
     if concept in {
@@ -703,6 +768,8 @@ def _target_name_for_arch_fact(
             return f"slc/{source_row_id}_spend"
         if base_name == "slc/student_loan_repayment":
             return _slc_repayment_target_name(base_name, geography_id, row)
+        if base_name == "voa/council_tax":
+            return _council_tax_target_name(base_name, geography_id, row)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -711,6 +778,34 @@ def _target_name_for_arch_fact(
     }
     suffix = country_suffixes.get(str(geography_id))
     return f"{base_name}_{suffix}" if suffix else base_name
+
+
+def _target_period_for_arch_fact(base_name: str, row: Mapping[str, Any]) -> int:
+    if base_name == "sss/scottish_child_payment":
+        period = _mapping_value(row.get("period"))
+        value = period.get("value")
+        if period.get("type") == "fiscal_year" and isinstance(value, str):
+            return int(value.split("-", maxsplit=1)[0])
+    return _arch_consumer_fact_period(row)
+
+
+def _council_tax_target_name(
+    base_name: str,
+    geography_id: object,
+    row: Mapping[str, Any],
+) -> str:
+    region = _microplex_geography_code("region", geography_id)
+    if not region:
+        return base_name
+    layout = _mapping_value(row.get("layout"))
+    measure_id = str(layout.get("measure_id") or "")
+    if measure_id == "total":
+        suffix = "total"
+    elif measure_id.startswith("band_") and len(measure_id) == len("band_a"):
+        suffix = measure_id.removeprefix("band_").upper()
+    else:
+        return base_name
+    return f"{base_name}/{region}/{suffix}"
 
 
 def _student_loan_plan_value(plan: str) -> str:

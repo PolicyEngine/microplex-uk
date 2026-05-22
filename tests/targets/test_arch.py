@@ -271,6 +271,96 @@ def _slc_repayment_fact(
     return row
 
 
+def _ons_savings_interest_fact(*, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_personal_income.savings_interest_income",
+        value=value,
+        source_concept="ons.haxv_households_s14_interest_resources",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2025}
+    row["entity"] = {"name": "household", "role": "ons_s14_households_sector"}
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["layout"] = {"source_row_id": "haxv", "measure_id": "amount"}
+    return row
+
+
+def _scottish_child_payment_fact(*, value: float) -> dict:
+    row = _consumer_fact(
+        concept="uk_public_sector.scottish_child_payment_expenditure",
+        value=value,
+        geography_id="S92000003",
+        geography_level="region",
+        source_concept="scottish_government.scottish_child_payment_spend",
+    )
+    row["period"] = {"type": "fiscal_year", "value": "2025-26"}
+    row["source"]["source_name"] = "scottish_government"
+    row["observed_measure"]["source_name"] = "scottish_government"
+    row["layout"] = {
+        "source_row_id": "scottish_child_payment",
+        "measure_id": "spend",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_social_security",
+        "constraints": [
+            {
+                "variable": "uk_social_security.benefit",
+                "operator": "==",
+                "value": "scottish_child_payment",
+            }
+        ],
+    }
+    return row
+
+
+def _council_tax_band_fact(
+    *,
+    geography_id: str,
+    measure_id: str,
+    value: float,
+    source_name: str = "voa",
+) -> dict:
+    region = {
+        "E12000007": "LONDON",
+        "S92000003": "SCOTLAND",
+    }[geography_id]
+    row = _consumer_fact(
+        concept="uk_housing.council_tax_chargeable_dwellings",
+        value=value,
+        geography_id=geography_id,
+        geography_level="region",
+        source_concept=f"{source_name}.council_tax_band_chargeable_properties",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2025}
+    row["aggregation"] = {"method": "count"}
+    row["entity"] = {"name": "dwelling", "role": "chargeable_council_tax_dwelling"}
+    row["observed_measure"]["unit"] = "count"
+    row["source"]["source_name"] = source_name
+    row["observed_measure"]["source_name"] = source_name
+    row["layout"] = {"source_row_id": region.lower(), "measure_id": measure_id}
+    constraints = [
+        {
+            "variable": "uk_region",
+            "operator": "==",
+            "value": region,
+        }
+    ]
+    if measure_id.startswith("band_"):
+        constraints.insert(
+            0,
+            {
+                "variable": "council_tax_band",
+                "operator": "==",
+                "value": measure_id.removeprefix("band_").upper(),
+            },
+        )
+    row["universe_constraints"] = {
+        "domain": "uk_council_tax_chargeable_dwellings",
+        "constraints": constraints,
+    }
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -622,6 +712,90 @@ def test_arch_provider_rolls_up_slc_repayment_components(tmp_path: Path) -> None
         "slc.repayments.plan_2_full_time",
         "slc.repayments.plan_2_part_time",
     )
+
+
+def test_arch_provider_maps_ons_savings_and_scottish_child_payment(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_savings_interest_fact(value=95_576_000_000),
+            _scottish_child_payment_fact(value=471_000_000),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "ons/savings_interest_income",
+        "sss/scottish_child_payment",
+    ]
+    assert all(target.entity is EntityType.PERSON for target in targets)
+    assert [target.measure for target in targets] == [
+        "savings_interest_income",
+        "scottish_child_payment",
+    ]
+
+    savings, scottish_child_payment = targets
+    assert savings.source == "ons"
+    assert savings.filters == ()
+    assert scottish_child_payment.period == 2025
+    assert scottish_child_payment.source == "scottish_government"
+    assert scottish_child_payment.filters[0].feature == "region"
+    assert scottish_child_payment.filters[0].operator is FilterOperator.EQ
+    assert scottish_child_payment.filters[0].value == "SCOTLAND"
+    assert scottish_child_payment.metadata["geo_name"] == "Scotland"
+    assert scottish_child_payment.metadata["period_type"] == "fiscal_year"
+
+
+def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _council_tax_band_fact(
+                geography_id="E12000007",
+                measure_id="band_d",
+                value=775_300,
+            ),
+            _council_tax_band_fact(
+                geography_id="S92000003",
+                measure_id="total",
+                value=2_721_347,
+                source_name="scottish_government",
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "voa/council_tax/LONDON/D",
+        "voa/council_tax/SCOTLAND/total",
+    ]
+    assert all(target.entity is EntityType.HOUSEHOLD for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+
+    london_band_d, scotland_total = targets
+    assert london_band_d.filters[0].feature == "region"
+    assert london_band_d.filters[0].value == "LONDON"
+    assert london_band_d.filters[1].feature == "council_tax_band"
+    assert london_band_d.filters[1].operator is FilterOperator.EQ
+    assert london_band_d.filters[1].value == "D"
+    assert london_band_d.metadata["geo_code"] == "LONDON"
+    assert london_band_d.metadata["geo_name"] == "London"
+    assert scotland_total.source == "scottish_government"
+    assert len(scotland_total.filters) == 1
+    assert scotland_total.filters[0].feature == "region"
+    assert scotland_total.filters[0].operator is FilterOperator.EQ
+    assert scotland_total.filters[0].value == "SCOTLAND"
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:
