@@ -16,6 +16,7 @@ def _consumer_fact(
     value: float,
     geography_id: str = "GBR",
     geography_level: str = "country",
+    geography_name: str | None = None,
     source_concept: str | None = None,
 ) -> dict:
     return {
@@ -32,7 +33,11 @@ def _consumer_fact(
             "unit": "gbp",
         },
         "period": {"type": "fiscal_year", "value": 2025},
-        "geography": {"id": geography_id, "level": geography_level, "name": geography_id},
+        "geography": {
+            "id": geography_id,
+            "level": geography_level,
+            "name": geography_name or geography_id,
+        },
         "lineage": {
             "source_record_id": f"{concept}.all.amount",
             "source_cell_keys": ["cell-1"],
@@ -318,17 +323,20 @@ def _council_tax_band_fact(
     geography_id: str,
     measure_id: str,
     value: float,
+    geography_level: str = "region",
+    geography_name: str | None = None,
     source_name: str = "voa",
 ) -> dict:
     region = {
         "E12000007": "LONDON",
         "S92000003": "SCOTLAND",
-    }[geography_id]
+    }.get(geography_id)
     row = _consumer_fact(
         concept="uk_housing.council_tax_chargeable_dwellings",
         value=value,
         geography_id=geography_id,
-        geography_level="region",
+        geography_level=geography_level,
+        geography_name=geography_name,
         source_concept=f"{source_name}.council_tax_band_chargeable_properties",
     )
     row["period"] = {"type": "calendar_year", "value": 2025}
@@ -337,14 +345,19 @@ def _council_tax_band_fact(
     row["observed_measure"]["unit"] = "count"
     row["source"]["source_name"] = source_name
     row["observed_measure"]["source_name"] = source_name
-    row["layout"] = {"source_row_id": region.lower(), "measure_id": measure_id}
-    constraints = [
-        {
-            "variable": "uk_region",
-            "operator": "==",
-            "value": region,
-        }
-    ]
+    row["layout"] = {
+        "source_row_id": (region or geography_id).lower(),
+        "measure_id": measure_id,
+    }
+    constraints = []
+    if region is not None:
+        constraints.append(
+            {
+                "variable": "uk_region",
+                "operator": "==",
+                "value": region,
+            }
+        )
     if measure_id.startswith("band_"):
         constraints.insert(
             0,
@@ -1411,6 +1424,13 @@ def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:
                 value=2_721_347,
                 source_name="scottish_government",
             ),
+            _council_tax_band_fact(
+                geography_id="E06000001",
+                geography_level="local_authority",
+                geography_name="Hartlepool UA",
+                measure_id="band_a",
+                value=24_090,
+            ),
         ],
     )
 
@@ -1421,12 +1441,13 @@ def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:
     assert [target.name for target in targets] == [
         "voa/council_tax/LONDON/D",
         "voa/council_tax/SCOTLAND/total",
+        "voa/council_tax/E06000001/A",
     ]
     assert all(target.entity is EntityType.HOUSEHOLD for target in targets)
     assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
     assert all(target.measure is None for target in targets)
 
-    london_band_d, scotland_total = targets
+    london_band_d, scotland_total, hartlepool_band_a = targets
     assert london_band_d.filters[0].feature == "region"
     assert london_band_d.filters[0].value == "LONDON"
     assert london_band_d.filters[1].feature == "council_tax_band"
@@ -1439,6 +1460,14 @@ def test_arch_provider_maps_council_tax_band_counts(tmp_path: Path) -> None:
     assert scotland_total.filters[0].feature == "region"
     assert scotland_total.filters[0].operator is FilterOperator.EQ
     assert scotland_total.filters[0].value == "SCOTLAND"
+    assert hartlepool_band_a.filters[0].feature == "local_authority"
+    assert hartlepool_band_a.filters[0].operator is FilterOperator.EQ
+    assert hartlepool_band_a.filters[0].value == "E06000001"
+    assert hartlepool_band_a.filters[1].feature == "council_tax_band"
+    assert hartlepool_band_a.filters[1].operator is FilterOperator.EQ
+    assert hartlepool_band_a.filters[1].value == "A"
+    assert hartlepool_band_a.metadata["geo_code"] == "E06000001"
+    assert hartlepool_band_a.metadata["geo_name"] == "Hartlepool UA"
 
 
 def test_arch_provider_maps_hmrc_spi_income_band_targets(tmp_path: Path) -> None:
