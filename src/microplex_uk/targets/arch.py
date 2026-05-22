@@ -251,6 +251,11 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         aggregation=TargetAggregation.COUNT,
         entity=EntityType.PERSON,
     ),
+    "household_transport.car_or_van_availability_household_share": UKArchConceptMapping(
+        "nts/household_vehicle_availability",
+        "num_vehicles",
+        aggregation=TargetAggregation.COUNT,
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -439,8 +444,13 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         lineage = _mapping_value(row.get("lineage"))
         target_variable = _target_variable_for_arch_fact(mapping, row)
 
-        geography_level = _microplex_geographic_level(geography)
-        geography_id = geography.get("id")
+        source_geography_level = _microplex_geographic_level(geography)
+        source_geography_id = geography.get("id")
+        geography_level, geography_id = _target_geography_for_arch_fact(
+            mapping,
+            source_geography_level,
+            source_geography_id,
+        )
         microplex_geo_code = _microplex_geography_code(geography_level, geography_id)
         filters = (
             *_geography_filters(geography_level, geography_id),
@@ -451,6 +461,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             or observed_measure.get("source_name")
             or "arch"
         )
+        source_name = _target_source_for_arch_fact(mapping, source_name)
         period = _target_period_for_arch_fact(mapping.name, row)
         target_value = _target_value_for_arch_fact(mapping, row, target_variable)
         value_metadata = _target_value_metadata(mapping, row, target_variable)
@@ -459,7 +470,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         return TargetSpec(
             name=_target_name_for_arch_fact(
                 mapping.name,
-                geography_id,
+                source_geography_id,
                 row,
                 target_variable,
             ),
@@ -474,13 +485,18 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             aggregation=mapping.aggregation,
             filters=filters,
             source=source_name,
-            units=observed_measure.get("unit"),
+            units=_target_units_for_arch_fact(mapping, observed_measure.get("unit")),
             metadata={
                 "variable": target_variable,
                 "geographic_level": geography_level,
                 "geo_code": microplex_geo_code,
-                "geo_name": _microplex_geography_name_from_source(geography),
-                "source_geo_code": geography_id,
+                "geo_name": _target_geography_name_for_arch_fact(
+                    mapping,
+                    geography,
+                    geography_id,
+                ),
+                "source_geographic_level": source_geography_level,
+                "source_geo_code": source_geography_id,
                 "concept": concept,
                 "source_concept": concept_alignment.get("source_concept")
                 or observed_measure.get("source_concept"),
@@ -852,6 +868,8 @@ _UC_FAMILY_TYPE_VALUES = {
     "couple_with_children": "COUPLE_WITH_CHILDREN",
 }
 
+_NTS_TARGET_HOUSEHOLD_BASE = 29_600_000
+
 
 def _microplex_geography_code(
     geography_level: str,
@@ -895,6 +913,44 @@ def _geography_filters(
             value=_microplex_geography_code(geography_level, geography_id),
         ),
     )
+
+
+def _target_geography_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    source_geography_level: str,
+    source_geography_id: object,
+) -> tuple[str, object]:
+    if mapping.name == "nts/household_vehicle_availability":
+        return "national", "GBR"
+    return source_geography_level, source_geography_id
+
+
+def _target_geography_name_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    source_geography: Mapping[str, Any],
+    target_geography_id: object,
+) -> object:
+    if mapping.name == "nts/household_vehicle_availability":
+        return _microplex_geography_name(target_geography_id)
+    return _microplex_geography_name_from_source(source_geography)
+
+
+def _target_source_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    source_name: str,
+) -> str:
+    if mapping.name == "nts/household_vehicle_availability":
+        return "nts"
+    return source_name
+
+
+def _target_units_for_arch_fact(
+    mapping: UKArchConceptMapping,
+    source_units: object,
+) -> object:
+    if mapping.name == "nts/household_vehicle_availability":
+        return "count"
+    return source_units
 
 
 _DWP_BENEFIT_CLAIMANT_PROFILES = {
@@ -1089,6 +1145,14 @@ def _constraint_filters(
             amount_filters.append(
                 TargetFilter(
                     feature=target_variable,
+                    operator=str(operator),
+                    value=value,
+                )
+            )
+        elif variable == "household.car_or_van_count":
+            filters.append(
+                TargetFilter(
+                    feature="num_vehicles",
                     operator=str(operator),
                     value=value,
                 )
@@ -1456,6 +1520,8 @@ def _target_name_for_arch_fact(
         if base_name == "dwp/uc/two_child_limit":
             profile = _dwp_two_child_limit_profile(row)
             return profile.name if profile is not None else base_name
+        if base_name == "nts/household_vehicle_availability":
+            return _nts_vehicle_availability_target_name(base_name, row)
         return base_name
     country_suffixes = {
         "ENG": "england",
@@ -1472,6 +1538,8 @@ def _target_value_for_arch_fact(
     target_variable: str,
 ) -> float:
     value = _numeric_value(row.get("value"))
+    if mapping.name == "nts/household_vehicle_availability":
+        return value * _NTS_TARGET_HOUSEHOLD_BASE
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1486,6 +1554,14 @@ def _target_value_metadata(
     row: Mapping[str, Any],
     target_variable: str,
 ) -> dict[str, object]:
+    if mapping.name == "nts/household_vehicle_availability":
+        return {
+            "source_value": _numeric_value(row.get("value")),
+            "source_unit": "share",
+            "target_household_base": _NTS_TARGET_HOUSEHOLD_BASE,
+            "target_adjustment": "policyengine_nts_share_times_uk_household_base",
+            "target_proxy": "england_nts_rate_applied_to_policyengine_uk_household_base",
+        }
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1669,6 +1745,19 @@ def _uc_payment_annual_bounds(row: Mapping[str, Any]) -> tuple[float, float | No
     if lower is None:
         return None
     return lower, upper
+
+
+def _nts_vehicle_availability_target_name(
+    base_name: str,
+    row: Mapping[str, Any],
+) -> str:
+    layout = _mapping_value(row.get("layout"))
+    suffixes = {
+        "no_car_or_van": "nts/households_no_vehicle",
+        "one_car_or_van": "nts/households_one_vehicle",
+        "two_or_more_cars_or_vans": "nts/households_two_plus_vehicles",
+    }
+    return suffixes.get(str(layout.get("source_row_id")), base_name)
 
 
 def _student_loan_plan_value(plan: str) -> str:

@@ -764,6 +764,44 @@ def _dwp_two_child_limit_fact(
     return row
 
 
+def _nts_vehicle_share_fact(
+    *,
+    source_row_id: str,
+    value: float,
+    operator: str,
+    car_count: int,
+) -> dict:
+    row = _consumer_fact(
+        concept="household_transport.car_or_van_availability_household_share",
+        value=value,
+        geography_id="E92000001",
+        source_concept="dft_nts.household_car_availability_share",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2024}
+    row["entity"] = {"name": "household", "role": "private_household"}
+    row["aggregation"] = {"method": "share"}
+    row["observed_measure"]["unit"] = "share"
+    row["source"]["source_name"] = "dft"
+    row["observed_measure"]["source_name"] = "dft"
+    row["layout"] = {
+        "source_row_id": source_row_id,
+        "measure_id": "household_share",
+    }
+    row["universe_constraints"] = {
+        "domain": "household_transport",
+        "constraints": [
+            {
+                "variable": "household.car_or_van_count",
+                "operator": operator,
+                "value": car_count,
+            }
+        ],
+    }
+    row["lineage"]["source_record_id"] = f"dft.nts.{source_row_id}"
+    row["lineage"]["source_cell_keys"] = [f"cell-{source_row_id}"]
+    return row
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -1770,6 +1808,71 @@ def test_arch_provider_maps_two_child_limit_targets(tmp_path: Path) -> None:
         ("uc_is_child_limit_affected", FilterOperator.GT, 0),
         ("uc_individual_disabled_child_element", FilterOperator.GT, 0),
     ]
+
+
+def test_arch_provider_maps_nts_vehicle_share_targets(tmp_path: Path) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _nts_vehicle_share_fact(
+                source_row_id="no_car_or_van",
+                value=0.22,
+                operator="==",
+                car_count=0,
+            ),
+            _nts_vehicle_share_fact(
+                source_row_id="one_car_or_van",
+                value=0.44,
+                operator="==",
+                car_count=1,
+            ),
+            _nts_vehicle_share_fact(
+                source_row_id="two_or_more_cars_or_vans",
+                value=0.34,
+                operator=">=",
+                car_count=2,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2024, provider_filters={"sources": ["nts"]})
+    ).targets
+
+    assert [target.name for target in targets] == [
+        "nts/households_no_vehicle",
+        "nts/households_one_vehicle",
+        "nts/households_two_plus_vehicles",
+    ]
+    assert [target.value for target in targets] == [
+        6_512_000,
+        13_024_000,
+        10_064_000,
+    ]
+    assert all(target.source == "nts" for target in targets)
+    assert all(target.units == "count" for target in targets)
+    assert all(target.aggregation is TargetAggregation.COUNT for target in targets)
+    assert all(target.measure is None for target in targets)
+    assert all(target.metadata["geographic_level"] == "national" for target in targets)
+    assert all(target.metadata["geo_code"] == "GBR" for target in targets)
+    assert all(target.metadata["source_geo_code"] == "E92000001" for target in targets)
+    assert [(f.feature, f.operator, f.value) for f in targets[0].filters] == [
+        ("num_vehicles", FilterOperator.EQ, 0),
+    ]
+    assert [(f.feature, f.operator, f.value) for f in targets[2].filters] == [
+        ("num_vehicles", FilterOperator.GTE, 2),
+    ]
+    assert targets[0].metadata["source_value"] == 0.22
+    assert targets[0].metadata["target_household_base"] == 29_600_000
+    assert (
+        targets[0].metadata["target_adjustment"]
+        == "policyengine_nts_share_times_uk_household_base"
+    )
+    assert (
+        targets[0].metadata["target_proxy"]
+        == "england_nts_rate_applied_to_policyengine_uk_household_base"
+    )
 
 
 def test_arch_provider_applies_provider_filters(tmp_path: Path) -> None:
