@@ -523,6 +523,45 @@ def _ehs_social_rent_fact(*, value: float = 118) -> dict:
     return row
 
 
+def _ons_private_rent_fact(*, value: float = 1_374) -> dict:
+    row = _consumer_fact(
+        concept="uk_housing.average_monthly_private_rent",
+        value=value,
+        geography_id="GBR",
+        source_concept="ons_prhi.average_monthly_private_rent",
+    )
+    row["period"] = {"type": "month", "value": "2026-02"}
+    row["entity"] = {"name": "dwelling", "role": "private_rented_dwelling"}
+    row["observed_measure"]["unit"] = "gbp_per_month"
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["source"]["source_table"] = "Private rent and house prices UK March 2026"
+    row["observed_measure"]["source_table"] = (
+        "Private rent and house prices UK March 2026"
+    )
+    row["aggregation"] = {"method": "mean"}
+    row["layout"] = {
+        "source_row_id": "private_rent",
+        "measure_id": "average_monthly_rent",
+        "record_set_id": "ons_prhi.month2026_02.uk_private_rent",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_housing",
+        "constraints": [
+            {
+                "variable": "housing.tenure",
+                "operator": "==",
+                "value": "private_rent",
+            }
+        ],
+    }
+    row["lineage"]["source_record_id"] = (
+        "ons_prhi.month2026_02.uk_private_rent.private_rent.average_monthly_rent"
+    )
+    row["lineage"]["source_cell_keys"] = ["cell-average-monthly-rent"]
+    return row
+
+
 def _ons_population_projection_fact(
     *,
     source_row_id: str,
@@ -1557,6 +1596,47 @@ def test_arch_provider_maps_ehs_social_rent_rate_to_pe_target(
     assert (
         target.metadata["target_proxy"]
         == "england_ehs_social_rent_rate_applied_to_policyengine_uk_social_renter_base"
+    )
+
+
+def test_arch_provider_maps_ons_private_rent_rate_to_pe_target(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(facts_path, [_ons_private_rent_fact()])
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025, provider_filters={"sources": ["ehs"]})
+    ).targets
+
+    assert len(targets) == 1
+    target = targets[0]
+    assert target.name == "housing/rent_private"
+    assert target.entity is EntityType.HOUSEHOLD
+    assert target.value == 89_035_200_000
+    assert target.measure == "rent"
+    assert target.aggregation is TargetAggregation.SUM
+    assert target.source == "ehs"
+    assert target.units == "gbp"
+    assert [(f.feature, f.operator, f.value) for f in target.filters] == [
+        ("tenure_type", FilterOperator.EQ, "RENT_PRIVATELY"),
+    ]
+    assert target.metadata["variable"] == "rent"
+    assert target.metadata["geographic_level"] == "national"
+    assert target.metadata["geo_code"] == "GBR"
+    assert target.metadata["source_geo_code"] == "GBR"
+    assert target.metadata["source_period_value"] == "2026-02"
+    assert target.metadata["source_value"] == 1_374
+    assert target.metadata["source_unit"] == "gbp_per_month"
+    assert target.metadata["target_months_per_year"] == 12
+    assert target.metadata["target_household_base"] == 5_400_000
+    assert (
+        target.metadata["target_adjustment"]
+        == "policyengine_prhi_monthly_private_rent_times_12_times_uk_private_renter_base"
+    )
+    assert (
+        target.metadata["target_proxy"]
+        == "ons_prhi_uk_private_rent_rate_applied_to_policyengine_uk_private_renter_base"
     )
 
 

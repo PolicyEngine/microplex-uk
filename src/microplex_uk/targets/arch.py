@@ -265,6 +265,10 @@ UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
         "housing/rent_social",
         "rent",
     ),
+    "uk_housing.average_monthly_private_rent": UKArchConceptMapping(
+        "housing/rent_private",
+        "rent",
+    ),
     "uk_personal_income.self_employment_income_recipients": UKArchConceptMapping(
         "hmrc/spi_income_band",
         "self_employment_income",
@@ -897,6 +901,8 @@ _HOUSEHOLD_TYPE_TARGET_NAMES = {
 _NTS_TARGET_HOUSEHOLD_BASE = 29_600_000
 _EHS_SOCIAL_RENT_WEEKS_PER_YEAR = 52
 _EHS_SOCIAL_RENT_HOUSEHOLD_BASE = 5_000_000
+_PRHI_PRIVATE_RENT_MONTHS_PER_YEAR = 12
+_PRHI_PRIVATE_RENT_HOUSEHOLD_BASE = 5_400_000
 
 
 def _microplex_geography_code(
@@ -975,7 +981,7 @@ def _target_source_for_arch_fact(
 ) -> str:
     if mapping.name == "nts/household_vehicle_availability":
         return "nts"
-    if mapping.name == "housing/rent_social":
+    if mapping.name in {"housing/rent_private", "housing/rent_social"}:
         return "ehs"
     return source_name
 
@@ -986,7 +992,7 @@ def _target_units_for_arch_fact(
 ) -> object:
     if mapping.name == "nts/household_vehicle_availability":
         return "count"
-    if mapping.name == "housing/rent_social":
+    if mapping.name in {"housing/rent_private", "housing/rent_social"}:
         return "gbp"
     return source_units
 
@@ -1198,15 +1204,23 @@ def _constraint_filters(
         elif (
             variable == "housing.tenure"
             and operator == "=="
-            and value == "social_rent"
         ):
-            filters.append(
-                TargetFilter(
-                    feature="tenure_type",
-                    operator="in",
-                    value=("RENT_FROM_COUNCIL", "RENT_FROM_HA"),
+            if value == "private_rent":
+                filters.append(
+                    TargetFilter(
+                        feature="tenure_type",
+                        operator="==",
+                        value="RENT_PRIVATELY",
+                    )
                 )
-            )
+            elif value == "social_rent":
+                filters.append(
+                    TargetFilter(
+                        feature="tenure_type",
+                        operator="in",
+                        value=("RENT_FROM_COUNCIL", "RENT_FROM_HA"),
+                    )
+                )
         elif (
             variable == "school.sector"
             and operator == "=="
@@ -1666,6 +1680,12 @@ def _target_value_for_arch_fact(
             * _EHS_SOCIAL_RENT_WEEKS_PER_YEAR
             * _EHS_SOCIAL_RENT_HOUSEHOLD_BASE
         )
+    if mapping.name == "housing/rent_private":
+        return (
+            value
+            * _PRHI_PRIVATE_RENT_MONTHS_PER_YEAR
+            * _PRHI_PRIVATE_RENT_HOUSEHOLD_BASE
+        )
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1698,6 +1718,16 @@ def _target_value_metadata(
             "target_proxy": "england_ehs_social_rent_rate_applied_to_policyengine_uk_social_renter_base",
             "source_period_value": _mapping_value(row.get("period")).get("value"),
         }
+    if mapping.name == "housing/rent_private":
+        return {
+            "source_value": _numeric_value(row.get("value")),
+            "source_unit": "gbp_per_month",
+            "target_months_per_year": _PRHI_PRIVATE_RENT_MONTHS_PER_YEAR,
+            "target_household_base": _PRHI_PRIVATE_RENT_HOUSEHOLD_BASE,
+            "target_adjustment": "policyengine_prhi_monthly_private_rent_times_12_times_uk_private_renter_base",
+            "target_proxy": "ons_prhi_uk_private_rent_rate_applied_to_policyengine_uk_private_renter_base",
+            "source_period_value": _mapping_value(row.get("period")).get("value"),
+        }
     if (
         mapping.name == "hmrc/spi_income_band"
         and mapping.aggregation is TargetAggregation.SUM
@@ -1717,7 +1747,7 @@ def _target_value_metadata(
 
 
 def _target_period_for_arch_fact(base_name: str, row: Mapping[str, Any]) -> int:
-    if base_name == "housing/rent_social":
+    if base_name in {"housing/rent_private", "housing/rent_social"}:
         return 2025
     if base_name == "sss/scottish_child_payment":
         period = _mapping_value(row.get("period"))
