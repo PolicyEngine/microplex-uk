@@ -733,6 +733,61 @@ def _ons_land_value_fact(*, source_row_id: str, value: float) -> dict:
     return row
 
 
+def _ons_regional_land_profile_fact(
+    *,
+    region: str,
+    measure_id: str,
+    value: float,
+) -> dict:
+    concept_by_measure = {
+        "avg_house_price": "uk_land_profile.average_house_price",
+        "dwellings": "uk_land_profile.dwelling_count",
+    }
+    row = _consumer_fact(
+        concept=concept_by_measure[measure_id],
+        value=value,
+        geography_id="GBR",
+        source_concept=f"policyengine_uk_data.regional_land_values.{measure_id}",
+    )
+    row["period"] = {"type": "calendar_year", "value": 2025}
+    row["entity"] = {"name": "dwelling", "role": "regional_land_value_split_profile"}
+    row["observed_measure"]["unit"] = (
+        "gbp" if measure_id == "avg_house_price" else "count"
+    )
+    row["source"]["source_name"] = "ons"
+    row["observed_measure"]["source_name"] = "ons"
+    row["source"]["source_table"] = (
+        "PolicyEngine UK regional_land_values.csv profile used to split ONS "
+        "household land value"
+    )
+    row["observed_measure"]["source_table"] = row["source"]["source_table"]
+    row["source"]["vintage"] = "policyengine_uk_data_regional_land_profile"
+    row["aggregation"] = {
+        "method": "mean" if measure_id == "avg_house_price" else "count"
+    }
+    row["layout"] = {
+        "source_row_id": region,
+        "measure_id": measure_id,
+        "record_set_id": "ons.cy2025.policyengine_uk_regional_land_profile",
+    }
+    row["universe_constraints"] = {
+        "domain": "uk_household_land_value_regional_split_profile",
+        "constraints": [
+            {
+                "variable": "region",
+                "operator": "==",
+                "value": region,
+            }
+        ],
+    }
+    row["lineage"]["source_record_id"] = (
+        f"ons.cy2025.policyengine_uk_regional_land_profile.{region}.{measure_id}"
+    )
+    row["lineage"]["source_cell_keys"] = [f"cell-{region}-{measure_id}"]
+    row["lineage"]["source_row_keys"] = [f"row-{region}"]
+    return row
+
+
 def _ons_population_projection_fact(
     *,
     source_row_id: str,
@@ -2077,6 +2132,112 @@ def test_arch_provider_maps_ons_land_value_profile_to_pe_targets(
     assert "target_split" not in total.metadata
 
 
+def test_arch_provider_maps_regional_land_profile_to_pe_region_targets(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    _write_jsonl(
+        facts_path,
+        [
+            _ons_land_value_fact(
+                source_row_id="total_economy",
+                value=7_117_771_000_000,
+            ),
+            _ons_regional_land_profile_fact(
+                region="NORTH_EAST",
+                measure_id="avg_house_price",
+                value=165_257,
+            ),
+            _ons_regional_land_profile_fact(
+                region="NORTH_EAST",
+                measure_id="dwellings",
+                value=1_280_700,
+            ),
+            _ons_regional_land_profile_fact(
+                region="LONDON",
+                measure_id="avg_house_price",
+                value=551_294,
+            ),
+            _ons_regional_land_profile_fact(
+                region="LONDON",
+                measure_id="dwellings",
+                value=3_813_790,
+            ),
+        ],
+    )
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(
+            period=2025,
+            provider_filters={
+                "sources": ["ons"],
+                "concepts": ["uk_wealth.land_value"],
+            },
+        )
+    ).targets
+
+    household_share = 4_309_138_000_000 / (
+        4_309_138_000_000 + 1_757_818_000_000
+    )
+    household_land = 7_100_000_000_000 * household_share
+    north_east_wealth = 165_257 * 1_280_700
+    london_wealth = 551_294 * 3_813_790
+    total_profile_wealth = north_east_wealth + london_wealth
+    north_east_share = north_east_wealth / total_profile_wealth
+    london_share = london_wealth / total_profile_wealth
+
+    assert [target.name for target in targets] == [
+        "ons/household_land_value",
+        "ons/corporate_land_value",
+        "ons/land_value",
+        "ons/household_land_value/NORTH_EAST",
+        "ons/household_land_value/LONDON",
+    ]
+    regional = {
+        target.name.removeprefix("ons/household_land_value/"): target
+        for target in targets
+        if target.name.startswith("ons/household_land_value/")
+    }
+    assert regional["NORTH_EAST"].value == pytest.approx(
+        household_land * north_east_share
+    )
+    assert regional["LONDON"].value == pytest.approx(household_land * london_share)
+    assert all(target.entity is EntityType.HOUSEHOLD for target in regional.values())
+    assert all(
+        target.aggregation is TargetAggregation.SUM for target in regional.values()
+    )
+    assert all(target.measure == "household_land_value" for target in regional.values())
+    assert all(target.filters == () for target in regional.values())
+
+    north_east = regional["NORTH_EAST"]
+    assert north_east.metadata["geographic_level"] == "region"
+    assert north_east.metadata["geo_code"] is None
+    assert north_east.metadata["geo_name"] == "NORTH_EAST"
+    assert north_east.metadata["source_record_id"] == (
+        "ons_nbs.cy2024.total_economy_land.total_economy.land_value"
+    )
+    assert north_east.metadata["source_record_ids"] == (
+        "ons_nbs.cy2024.total_economy_land.total_economy.land_value",
+        "ons.cy2025.policyengine_uk_regional_land_profile."
+        "NORTH_EAST.avg_house_price",
+        "ons.cy2025.policyengine_uk_regional_land_profile.NORTH_EAST.dwellings",
+    )
+    assert north_east.metadata["target_regional_share"] == pytest.approx(
+        north_east_share
+    )
+    assert (
+        north_east.metadata["target_regional_profile"]
+        == "policyengine_uk_data_regional_land_values_csv"
+    )
+    assert (
+        north_east.metadata["target_regional_profile_formula"]
+        == "avg_house_price_times_dwellings_share_of_total"
+    )
+    assert north_east.metadata["target_region_property_wealth"] == north_east_wealth
+    assert north_east.metadata["target_region_avg_house_price"] == 165_257
+    assert north_east.metadata["target_region_dwellings"] == 1_280_700
+
+
 def test_arch_provider_maps_ons_and_nrs_demographic_counts(tmp_path: Path) -> None:
     facts_path = tmp_path / "consumer_facts.jsonl"
     _write_jsonl(
@@ -2146,6 +2307,36 @@ def test_arch_provider_maps_ons_and_nrs_demographic_counts(tmp_path: Path) -> No
     assert (
         scotland_babies.metadata["target_proxy"]
         == "nrs_live_birth_count_for_babies_under_1"
+    )
+
+
+def test_arch_provider_maps_policyengine_demographics_profile_names(
+    tmp_path: Path,
+) -> None:
+    facts_path = tmp_path / "consumer_facts.jsonl"
+    regional_age = _ons_population_projection_fact(
+        source_row_id="east_age_0_9",
+        value=723_000,
+    )
+    regional_age["source"]["source_table"] = (
+        "PolicyEngine UK demographics.csv target profile extracted from "
+        "ONS subnational projections and NRS Scotland inputs"
+    )
+    regional_age["observed_measure"]["source_table"] = regional_age["source"][
+        "source_table"
+    ]
+    _write_jsonl(facts_path, [regional_age])
+
+    targets = ArchConsumerFactJSONLUKTargetProvider(facts_path).load_target_set(
+        TargetQuery(period=2025)
+    ).targets
+
+    assert [target.name for target in targets] == ["ons/east_age_0_9"]
+    assert targets[0].value == 723_000
+    assert targets[0].filters == ()
+    assert (
+        targets[0].metadata["target_profile"]
+        == "policyengine_uk_data_demographics_csv"
     )
 
 

@@ -49,6 +49,21 @@ class _DWPTwoChildLimitProfile:
     entity: EntityType
 
 
+@dataclass(frozen=True)
+class _ONSRegionalLandProfile:
+    """PolicyEngine target profile row for splitting household land by region."""
+
+    region: str
+    avg_house_price: float
+    dwellings: float
+    avg_house_price_row: Mapping[str, Any]
+    dwellings_row: Mapping[str, Any]
+
+    @property
+    def property_wealth(self) -> float:
+        return self.avg_house_price * self.dwellings
+
+
 UK_ARCH_CONCEPT_TO_TARGET: Mapping[str, UKArchConceptMapping] = {
     "uk_public_sector.income_tax_receipts_accrued": UKArchConceptMapping(
         "obr/income_tax",
@@ -966,6 +981,11 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
         if "uk_wealth.land_value" not in self.concept_mappings:
             return []
 
+        rows = list(rows)
+        regional_profiles = _ons_regional_land_profiles(rows)
+        total_regional_property_wealth = sum(
+            profile.property_wealth for profile in regional_profiles.values()
+        )
         targets: list[TargetSpec] = []
         for row in rows:
             if not _is_ons_total_land_value_fact(row):
@@ -999,6 +1019,7 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
             )
             source_cell_keys = tuple(lineage.get("source_cell_keys") or ())
             source_row_keys = tuple(lineage.get("source_row_keys") or ())
+            source_record_id = lineage.get("source_record_id")
 
             value_by_variable = {
                 "household_land_value": (
@@ -1014,52 +1035,57 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                 "corporate_land_value": "ons/corporate_land_value",
                 "land_value": "ons/land_value",
             }
+
+            def land_metadata(variable: str, year: int) -> dict[str, object]:
+                metadata: dict[str, object] = {
+                    "variable": variable,
+                    "geographic_level": "national",
+                    "geo_code": "GBR",
+                    "geo_name": _microplex_geography_name("GBR"),
+                    "source_geographic_level": source_geography_level,
+                    "source_geo_code": source_geography_id,
+                    "concept": "uk_wealth.land_value",
+                    "source_concept": source_concept,
+                    "source_table": source_table,
+                    "source_url": source.get("url"),
+                    "source_record_id": source_record_id,
+                    "source_cell_keys": source_cell_keys,
+                    "source_row_keys": source_row_keys,
+                    "forecast_vintage": source.get("vintage"),
+                    "period_type": period.get("type"),
+                    "schema_version": row.get("schema_version"),
+                    "source_value": source_value,
+                    "source_period_value": period.get("value"),
+                    "target_base_year": _ONS_LAND_BASE_YEAR,
+                    "target_total_land_value": total_land_value,
+                    "target_rounding_base": _ONS_LAND_TOTAL_ROUNDING_BASE,
+                    "target_adjustment": "policyengine_2024_total_land_rounded_to_100bn_and_held_constant",
+                }
+                if variable != "land_value":
+                    metadata.update(
+                        {
+                            "target_share_base_year": _ONS_LAND_SHARE_BASE_YEAR,
+                            "target_sector_share": (
+                                _ONS_LAND_HOUSEHOLD_SHARE
+                                if variable == "household_land_value"
+                                else _ONS_LAND_CORPORATE_SHARE
+                            ),
+                            "target_split": "policyengine_2020_household_corporate_land_shares",
+                        }
+                    )
+                if year != _ONS_LAND_BASE_YEAR:
+                    metadata["target_projection"] = (
+                        "held_constant_from_2024_ons_total_land_value"
+                    )
+                return metadata
+
             for year in _ONS_LAND_TARGET_YEARS:
                 for variable in (
                     "household_land_value",
                     "corporate_land_value",
                     "land_value",
                 ):
-                    metadata = {
-                        "variable": variable,
-                        "geographic_level": "national",
-                        "geo_code": "GBR",
-                        "geo_name": _microplex_geography_name("GBR"),
-                        "source_geographic_level": source_geography_level,
-                        "source_geo_code": source_geography_id,
-                        "concept": "uk_wealth.land_value",
-                        "source_concept": source_concept,
-                        "source_table": source_table,
-                        "source_url": source.get("url"),
-                        "source_record_id": lineage.get("source_record_id"),
-                        "source_cell_keys": source_cell_keys,
-                        "source_row_keys": source_row_keys,
-                        "forecast_vintage": source.get("vintage"),
-                        "period_type": period.get("type"),
-                        "schema_version": row.get("schema_version"),
-                        "source_value": source_value,
-                        "source_period_value": period.get("value"),
-                        "target_base_year": _ONS_LAND_BASE_YEAR,
-                        "target_total_land_value": total_land_value,
-                        "target_rounding_base": _ONS_LAND_TOTAL_ROUNDING_BASE,
-                        "target_adjustment": "policyengine_2024_total_land_rounded_to_100bn_and_held_constant",
-                    }
-                    if variable != "land_value":
-                        metadata.update(
-                            {
-                                "target_share_base_year": _ONS_LAND_SHARE_BASE_YEAR,
-                                "target_sector_share": (
-                                    _ONS_LAND_HOUSEHOLD_SHARE
-                                    if variable == "household_land_value"
-                                    else _ONS_LAND_CORPORATE_SHARE
-                                ),
-                                "target_split": "policyengine_2020_household_corporate_land_shares",
-                            }
-                        )
-                    if year != _ONS_LAND_BASE_YEAR:
-                        metadata["target_projection"] = (
-                            "held_constant_from_2024_ons_total_land_value"
-                        )
+                    metadata = land_metadata(variable, year)
 
                     targets.append(
                         TargetSpec(
@@ -1068,6 +1094,88 @@ class ArchConsumerFactJSONLUKTargetProvider(TargetProvider):
                             value=value_by_variable[variable],
                             period=year,
                             measure=variable,
+                            aggregation=TargetAggregation.SUM,
+                            filters=(),
+                            source=source_name,
+                            units=observed_measure.get("unit"),
+                            metadata=metadata,
+                        )
+                    )
+                if total_regional_property_wealth <= 0:
+                    continue
+                household_value = value_by_variable["household_land_value"]
+                for profile in regional_profiles.values():
+                    regional_share = (
+                        profile.property_wealth / total_regional_property_wealth
+                    )
+                    profile_rows = (
+                        profile.avg_house_price_row,
+                        profile.dwellings_row,
+                    )
+                    profile_record_ids = tuple(
+                        _mapping_value(component.get("lineage")).get(
+                            "source_record_id"
+                        )
+                        for component in profile_rows
+                    )
+                    profile_cell_keys = tuple(
+                        cell_key
+                        for component in profile_rows
+                        for cell_key in (
+                            _mapping_value(component.get("lineage")).get(
+                                "source_cell_keys"
+                            )
+                            or ()
+                        )
+                    )
+                    profile_row_keys = tuple(
+                        row_key
+                        for component in profile_rows
+                        for row_key in (
+                            _mapping_value(component.get("lineage")).get(
+                                "source_row_keys"
+                            )
+                            or ()
+                        )
+                    )
+                    metadata = land_metadata("household_land_value", year)
+                    metadata.update(
+                        {
+                            "geographic_level": "region",
+                            "geo_code": None,
+                            "geo_name": profile.region,
+                            "source_record_ids": (
+                                source_record_id,
+                                *profile_record_ids,
+                            ),
+                            "source_cell_keys": (
+                                *source_cell_keys,
+                                *profile_cell_keys,
+                            ),
+                            "source_row_keys": (
+                                *source_row_keys,
+                                *profile_row_keys,
+                            ),
+                            "target_regional_share": regional_share,
+                            "target_regional_profile": (
+                                "policyengine_uk_data_regional_land_values_csv"
+                            ),
+                            "target_regional_profile_formula": (
+                                "avg_house_price_times_dwellings_share_of_total"
+                            ),
+                            "target_region_property_wealth": profile.property_wealth,
+                            "target_region_avg_house_price": profile.avg_house_price,
+                            "target_region_dwellings": profile.dwellings,
+                            "target_regional_profile_period": 2025,
+                        }
+                    )
+                    targets.append(
+                        TargetSpec(
+                            name=f"ons/household_land_value/{profile.region}",
+                            entity=EntityType.HOUSEHOLD,
+                            value=household_value * regional_share,
+                            period=year,
+                            measure="household_land_value",
                             aggregation=TargetAggregation.SUM,
                             filters=(),
                             source=source_name,
@@ -1496,6 +1604,51 @@ def _is_ons_total_land_value_fact(row: Mapping[str, Any]) -> bool:
         and layout.get("measure_id") == "land_value"
         and geography.get("id") == "GBR"
     )
+
+
+def _is_ons_regional_land_profile_fact(row: Mapping[str, Any]) -> bool:
+    if _arch_consumer_fact_concept(row) not in {
+        "uk_land_profile.average_house_price",
+        "uk_land_profile.dwelling_count",
+    }:
+        return False
+    layout = _mapping_value(row.get("layout"))
+    if layout.get("record_set_id") == "ons.cy2025.policyengine_uk_regional_land_profile":
+        return True
+    source = _mapping_value(row.get("source"))
+    observed_measure = _mapping_value(row.get("observed_measure"))
+    source_table = source.get("source_table") or observed_measure.get("source_table")
+    return "regional_land_values.csv profile" in str(source_table)
+
+
+def _ons_regional_land_profiles(
+    rows: Iterable[Mapping[str, Any]],
+) -> dict[str, _ONSRegionalLandProfile]:
+    components: dict[str, dict[str, Mapping[str, Any]]] = {}
+    for row in rows:
+        if not _is_ons_regional_land_profile_fact(row):
+            continue
+        layout = _mapping_value(row.get("layout"))
+        region = str(layout.get("source_row_id") or "")
+        measure_id = str(layout.get("measure_id") or "")
+        if not region or measure_id not in {"avg_house_price", "dwellings"}:
+            continue
+        components.setdefault(region, {})[measure_id] = row
+
+    profiles: dict[str, _ONSRegionalLandProfile] = {}
+    for region, region_components in components.items():
+        avg_house_price_row = region_components.get("avg_house_price")
+        dwellings_row = region_components.get("dwellings")
+        if avg_house_price_row is None or dwellings_row is None:
+            continue
+        profiles[region] = _ONSRegionalLandProfile(
+            region=region,
+            avg_house_price=_numeric_value(avg_house_price_row.get("value")),
+            dwellings=_numeric_value(dwellings_row.get("value")),
+            avg_house_price_row=avg_house_price_row,
+            dwellings_row=dwellings_row,
+        )
+    return profiles
 
 
 def _is_mhclg_council_taxbase_after_support_fact(
@@ -2143,6 +2296,14 @@ def _target_value_metadata(
             "source_value": _numeric_value(row.get("value")),
             "target_adjustment": "policyengine_property_income_scale_1_9",
         }
+    if mapping.name == "ons/demographics":
+        source = _mapping_value(row.get("source"))
+        source_table = str(source.get("source_table") or "")
+        if "demographics.csv target profile" in source_table:
+            return {
+                "target_profile": "policyengine_uk_data_demographics_csv",
+                "target_profile_role": "pe_calibration_target_profile",
+            }
     if mapping.name == "ons/council_tax_band_d":
         value = _numeric_value(row.get("value"))
         rounded_value = round(value, 2)
@@ -2267,11 +2428,15 @@ def _household_type_target_name(base_name: str, row: Mapping[str, Any]) -> str:
 
 def _demographics_target_name(base_name: str, row: Mapping[str, Any]) -> str:
     layout = _mapping_value(row.get("layout"))
+    source = _mapping_value(row.get("source"))
     source_row_id = str(layout.get("source_row_id") or "")
     measure_id = str(layout.get("measure_id") or "")
     if source_row_id == "all":
         return "ons/uk_population"
     if source_row_id.startswith(("female_", "male_")):
+        return f"ons/{source_row_id}"
+    source_table = str(source.get("source_table") or "")
+    if "demographics.csv target profile" in source_table and source_row_id:
         return f"ons/{source_row_id}"
     if measure_id == "children_under_16_count":
         return "ons/scotland_children_under_16"
